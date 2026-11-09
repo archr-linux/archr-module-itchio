@@ -1,0 +1,316 @@
+{
+ "ports": {
+  "100liljumps.zip": {
+   "version": 4,
+   "name": "100liljumps.zip",
+   "items": [
+    "100 Lil Jumps.sh",
+    "100liljumps"
+   ],
+   "items_opt": null,
+   "attr": {
+    "title": "100 Lil Jumps",
+    "porter": [
+     "tabreturn"
+    ],
+    "desc": "Nara the frog has been cursed and can only make 100 jumps. Complete the challenge and break the curse.",
+    "desc_md": null,
+    "inst": "Ready to run.",
+    "inst_md": null,
+    "genres": [
+     "platformer"
+    ],
+    "image": {
+     "screenshot": "screenshot.png",
+     "covers": [],
+     "thumbnail": null,
+     "video": null
+    },
+    "rtr": true,
+    "exp": false,
+    "runtime": [],
+    "store": [
+     {
+      "name": "itch.io",
+      "gameurl": "https://koliao.itch.io/100-lil-jumps",
+      "developerurl": "https://koliao.itch.io"
+     }
+    ],
+    "availability": "full",
+    "reqs": [],
+    "arch": [
+     "aarch64"
+    ],
+    "min_glibc": ""
+   },
+   "source": {
+    "date_added": "2025-11-09",
+    "date_updated": "2025-12-24",
+    "md5": "4564098cc201d6f6366bd05943d8cf8f",
+    "release_id": "2025-12-24_0552",
+    "size": 87022919,
+    "url": "https://github.com/PortsMaster/PortMaster-New/releases/download/2025-12-24_0552/100liljumps.zip"
+   }
+  },
+  "6feetunder.zip": {
+   "version": 4,
+   "name": "6feetunder.zip",
+   "items": [
+    "6 Feet Under.sh",
+    "6feetunder"
+   ],
+   "items_opt": null,
+   "attr": {
+    "title": "6 Feet Under",
+    "porter": [
+     "Slobters"
+    ],
+    "desc": "Our zombie friend has risen from her grave. Help her find her way back home so she can rest easy.\nGame is focused on the speedrun community but if you're a casual player, this game is also good for you. ",
+    "desc_md": null,
+    "inst": "Ready to Run! Thanks to Stoff for making this game and generously allowing us to host it on our site.",
+    "inst_md": null,
+    "genres": [
+     "platformer"
+    ],
+    "image": {
+     "screenshot": "screenshot.png",
+     "covers": [
+      "cover.png"
+     ],
+     "thumbnail": null,
+     "video": null
+    },
+    "rtr": true,
+    "exp": false,
+    "runtime": [
+     "dotnet-8.0.12.squashfs",
+     "gmtoolkit.squashfs"
+    ],
+    "store": [
+     {
+      "name": "itch.io",
+      "gameurl": "https://thestoff.itch.io/6-feet-under",
+      "developerurl": "https://thestoff.itch.io"
+     }
+    ],
+    "availability": "full",
+    "reqs": [],
+    "arch": [
+     "aarch64"
+    ],
+    "min_glibc": ""
+   },
+   "source": {
+    "date_added": "2025-10-22",
+    "date_updated": "2025-10-22",
+    "md5": "8105b2f2987cddd57c537951cd3ba222",
+    "release_id": "2025-10-22_1131",
+    "size": 9814396,
+    "url": "https://github.com/PortsMaster/PortMaster-New/releases/download/2025-10-22_1131/6feetunder.zip"
+   }
+  },
+  "sprout.zip": {
+   "version": 4,
+   "name": "sprout.zip",
+   "items": [
+    "SPROUT.sh",
+    "sprout"
+   ],
+   "items_opt": null,
+   "attr": {
+    "title": "-SPROUT-",
+    "porter": [
+     "Fraxinus88"
+    ],
+    "desc": "-SPROUT- is a mini precision-platformer built for speed-running. Run, jump and dash your way through 100 levels across five unique lands, and restore your world to its former glory.",
+    "desc_md": null,
+    "inst": "Purchase the game from Steam. Download the game and place the game files in sprout/assets.",
+    "inst_md": null,
+    "genres": [
+     "platformer"
+    ],
+    "image": {
+     "screenshot": "screenshot.png",
+     "covers": [
+      "cover.png"
+     ],
+     "thumbnail": null,
+     "video": null
+    },
+    "rtr": false,
+    "exp": false,
+    "runtime": [
+     "dotnet-8.0.12.squashfs",
+     "gmtoolkit.squashfs"
+    ],
+    "store": [
+     {
+      "name": "Steam",
+      "gameurl": "https://store.steampowered.com/app/1336340/SPROUT/",
+      "developerurl": "https://x.com/ZedsquadronD"
+     }
+    ],
+    "availability": "paid",
+    "reqs": [],
+    "arch": [
+     "aarch64"
+    ],
+    "min_glibc": ""
+   },
+   "source": {
+    "date_added": "2025-07-16",
+    "date_updated": "2025-07-16",
+    "md5": "8e434078431e4bf189e5e03c6f234b28",
+    "release_id": "2025-07-16_2108",
+    "size": 8159843,
+    "url": "https://github.com/PortsMaster/PortMaster-New/releases/download/2025-07-16_2108/sprout.zip"
+   }
+  },
+  "2048.zip": {
+   "version": 2,
+   "name": "2048.zip",
+   "items": [
+    "2048.sh",
+    "2048/"
+   ],
+   "items_opt": null,
+   "attr": {
+    "title": "2048",
+    "desc": "The 2048 puzzle game",
+    "inst": "Ready to run.",
+    "genres": [
+     "puzzle"
+    ],
+    "porter": [
+     "Christian_Haitian"
+    ],
+    "image": {
+     "screenshot": "screenshot.jpg",
+     "covers": [],
+     "thumbnail": null,
+     "video": null
+    },
+    "rtr": true,
+    "runtime": [],
+    "reqs": [],
+    "arch": [
+     "aarch64",
+     "armhf"
+    ],
+    "desc_md": null,
+    "inst_md": null,
+    "exp": false,
+    "min_glibc": ""
+   },
+   "source": {
+    "date_added": "2021-09-10",
+    "date_updated": "2026-04-12",
+    "md5": "b41feda34b8cb175bfaabf9e42b962ed",
+    "release_id": "2026-04-12_1606",
+    "size": 83788,
+    "url": "https://github.com/PortsMaster/PortMaster-New/releases/download/2026-04-12_1606/2048.zip"
+   }
+  },
+  "akeyspath.zip": {
+   "version": 4,
+   "name": "akeyspath.zip",
+   "items": [
+    "A Key(s) Path.sh",
+    "akeyspath"
+   ],
+   "items_opt": null,
+   "attr": {
+    "title": "A Key(s) Path",
+    "porter": [
+     "tabreturn"
+    ],
+    "desc": "Build your way with your own keys. Your three movement keys (Left, Right, Jump) are available at the bottom of the screen; you can drag them in the world to use as platforms. But don't use too many, or you could run out of movement options!",
+    "desc_md": null,
+    "inst": "Game files are included and ready to run. Thanks, Geegaz! https://geegaz.itch.io/out-of-controls",
+    "inst_md": "Game files are included and ready to run. Thanks, [Geegaz](https://geegaz.itch.io/out-of-controls)!",
+    "genres": [
+     "puzzle",
+     "platformer"
+    ],
+    "image": {
+     "screenshot": "screenshot.png",
+     "covers": [],
+     "thumbnail": null,
+     "video": null
+    },
+    "rtr": true,
+    "exp": false,
+    "runtime": [
+     "frt_3.3.4.squashfs"
+    ],
+    "reqs": [],
+    "arch": [],
+    "min_glibc": ""
+   },
+   "source": {
+    "date_added": "2024-10-15",
+    "date_updated": "2025-06-24",
+    "md5": "7ddb515c728950318b4dae10e7b5bf30",
+    "release_id": "2025-06-24_0854",
+    "size": 6533327,
+    "url": "https://github.com/PortsMaster/PortMaster-New/releases/download/2025-06-24_0854/akeyspath.zip"
+   }
+  },
+  "astoryaboutbirds.zip": {
+   "version": 4,
+   "name": "astoryaboutbirds.zip",
+   "items": [
+    "A Story About Birds.sh",
+    "astoryaboutbirds"
+   ],
+   "items_opt": null,
+   "attr": {
+    "title": "A Story About Birds",
+    "porter": [
+     "Slobters"
+    ],
+    "desc": "The birds are coming back! So, gather some wood, some bird food, and build some amazing shelters. \nExplore Plumage Farm on a relaxing day, collect branches and seeds in form of a minigame that requires skill and get to know its inhabitants and regulars. \nHow will you use the day?",
+    "desc_md": null,
+    "inst": "Install port files. Buy game in Itch. Download \"asab-linux-v1.0.5.zip\" then extract file \"a-story-about-birds.arm64\" into \"ports\\astoryaboutbirds\" folder",
+    "inst_md": null,
+    "genres": [
+     "adventure",
+     "rhythm"
+    ],
+    "image": {
+     "screenshot": "screenshot.png",
+     "covers": [
+      "cover.png"
+     ],
+     "thumbnail": null,
+     "video": null
+    },
+    "rtr": false,
+    "exp": false,
+    "runtime": [
+     "weston_pkg_0.2.squashfs"
+    ],
+    "store": [
+     {
+      "name": "Itch.io",
+      "gameurl": "https://partnano.itch.io/a-story-about-birds",
+      "developerurl": "https://partnano.itch.io/"
+     }
+    ],
+    "availability": "paid",
+    "reqs": [],
+    "arch": [],
+    "min_glibc": ""
+   },
+   "source": {
+    "date_added": "2025-07-09",
+    "date_updated": "2026-02-07",
+    "md5": "455d33c094798165e9e2bdf714ec9f05",
+    "release_id": "2026-02-07_0859",
+    "size": 181807,
+    "url": "https://github.com/PortsMaster/PortMaster-New/releases/download/2026-02-07_0859/astoryaboutbirds.zip"
+   }
+  }
+ },
+ "utils": {}
+}
