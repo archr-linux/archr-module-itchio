@@ -27,17 +27,24 @@ launcher, com o tema do usuário. Especificação:
   **Remover** (o launcher pergunta antes de remover). O botão **Página no
   itch.io** (QR) só aparece quando o launcher anuncia `screen.qr` em
   `initialize.capabilities`; nesta versão do launcher ele não existe.
-- **Baixar**: só jogos grátis e "pague quanto quiser", só arquivos com a
-  extensão de um sistema ligado. Um `.zip` (ROM junto com manual e capa) é
-  aberto e só a ROM vai para o launcher. O download retoma de onde parou
-  (`Range`) se o app fechar no meio. Depois, `rom.install`; o launcher copia
-  a ROM, a capa e os dados para a biblioteca. O launcher só aceita instalar
-  até 10 minutos depois de o usuário apertar Baixar: um download que passa de
-  9 minutos para e pede outro aperto, que continua do arquivo parcial.
+- **Baixar e Instalar**, dois passos no detalhe:
+  1. **Baixar** (com progresso) traz o arquivo para `HOME/downloads/`: só
+     jogos grátis e "pague quanto quiser", só arquivos com a extensão de um
+     sistema ligado. Um `.zip` (ROM junto com manual e capa) é aberto e só a
+     ROM fica. Um download interrompido mostra **Continuar download** e
+     retoma de onde parou (`Range`), mesmo depois de fechar o app.
+  2. **Instalar** manda `rom.install` na hora (o aperto é a ação do usuário
+     que o launcher exige); o launcher copia a ROM, a capa e os dados para a
+     biblioteca, e o arquivo baixado é apagado. Depois: **Jogar** e
+     **Remover**. Um arquivo baixado e não instalado continua oferecendo
+     **Instalar** ao reabrir o app, e **Apagar download** (X).
+- **Falhas** aparecem num aviso e numa linha "Última tentativa" no detalhe,
+  com o motivo (o do launcher, quando é ele que recusa), e vão para o log.
 - **PortMaster**: jogos do itch.io que o catálogo público do PortMaster
   marca como prontos para rodar (`rtr`) em aarch64. O módulo não baixa nem
-  grava nada de port: pede `port.install` no mesmo instante do aperto (o
-  launcher exige até 5 s) e o launcher roda o instalador do próprio
+  grava nada de port: o botão é **Instalar** (um passo só) e pede
+  `port.install` no mesmo instante do aperto (o launcher exige até 5 s);
+  o launcher roda o instalador do próprio
   PortMaster. Um port que o usuário já instalou pelo PortMaster aparece como
   "Já instalado pelo PortMaster", sem Remover. Sem a página do itch.io, o
   detalhe do port sai só com os dados do PortMaster.
@@ -95,8 +102,13 @@ Tudo verificado no site em 2026-11-09, com páginas salvas em
 `module.toml`, `bin/itchio` (no pacote; sai do build), `locales/` (en,
 pt_BR, es, ru), `icons/` (Lucide 0.468.0, sem modificação), `src/`, `tests/`.
 No aparelho, o módulo guarda em `HOME` (`module-data/itchio`): `cache/`,
-`downloads/` (arquivos parciais e a ROM até o launcher copiar) e
-`state.json` (jogos instalados por ele e a resposta da idade).
+`downloads/` (arquivos parciais e as ROMs baixadas ainda não instaladas) e
+`state.json` (jogos instalados por ele, downloads prontos e parciais, a
+resposta da idade).
+
+Log: uma linha por passo no stderr (feeds, páginas, início, fim e falha de
+cada download com a causa, pedidos de instalação e o código da resposta):
+`journalctl -u 'archr-mod-itchio*'`.
 
 TODO: `preview.png` (640×480) para a Loja, quando o launcher desenhar as
 telas do app.

@@ -13,10 +13,11 @@ use crate::catalog::{self, Item};
 use crate::feed::FeedItem;
 use crate::game::{GameDetail, Price};
 use crate::itch::{Downloaded, Error, Itch};
+use crate::log;
 use crate::ports::Port;
 use crate::protocol::{self, Incoming, RpcError};
 use crate::settings::{self, Content, Hidden, Settings, Sort};
-use crate::state::{Installed, State};
+use crate::state::{Installed, Ready, State};
 use crate::systems;
 use crate::tasks::{cover_stem, Done, Task};
 
@@ -50,7 +51,7 @@ enum Job {
 enum Pending {
     RomList,
     PortList,
-    Install { id: String, done: Downloaded },
+    Install { id: String },
     PortInstall { id: String, name: String },
     Remove { id: String },
     Launch,
@@ -82,6 +83,9 @@ pub struct App {
     offline_shown: bool,
     /// The launcher draws `screen.qr` (listed in `initialize.capabilities`).
     qr: bool,
+    /// Why the last download or install of a game failed, shown on its
+    /// detail screen until the next try.
+    last_error: HashMap<String, Value>,
 }
 
 impl App {
@@ -111,6 +115,7 @@ impl App {
             open: None,
             offline_shown: false,
             qr: false,
+            last_error: HashMap::new(),
         }
     }
 
@@ -307,6 +312,8 @@ impl App {
                 self.toast(json!(if ok { "@toast.cache_cleared" } else { "@error.other" }), if ok { "good" } else { "bad" });
             }
             ("download", Some(id)) => self.download(&id),
+            ("install", Some(id)) => self.install(&id),
+            ("delete-download", Some(id)) => self.delete_download(&id),
             ("play", Some(id)) => self.play(&id),
             // The launcher asks the user itself before removing.
             ("remove", Some(id)) => self.remove(&id),
@@ -341,22 +348,31 @@ impl App {
                 }
             }
             (Pending::RomList | Pending::PortList, Err(e)) => eprintln!("itchio: list of installed games: {e}"),
-            (Pending::Install { id, done }, result) => {
-                let _ = std::fs::remove_file(self.home().join(&done.file));
+            (Pending::Install { id }, result) => {
                 self.jobs.remove(&id);
                 match result.map(|v| v.get("game_key").and_then(Value::as_str).map(str::to_string)) {
                     Ok(Some(game_key)) => {
-                        let installed = Installed {
-                            system: done.system.to_string(),
-                            game_key,
-                            upload_id: done.upload_id,
-                            etag: done.etag,
-                            port: None,
-                        };
-                        self.installed(&id, installed);
+                        log!("rom.install {id}: installed as {game_key}");
+                        if let Some(ready) = self.state.ready.remove(&id) {
+                            let _ = std::fs::remove_file(self.home().join(&ready.file));
+                            let installed = Installed {
+                                system: ready.system,
+                                game_key,
+                                upload_id: ready.upload_id,
+                                etag: ready.etag,
+                                port: None,
+                            };
+                            self.installed(&id, installed);
+                        }
                     }
-                    Ok(None) => self.toast(protocol::text("@error.install", json!({"detail": "no game_key"})), "bad"),
-                    Err(e) => self.install_failed(&e),
+                    Ok(None) => {
+                        log!("rom.install {id}: answer without game_key");
+                        self.fail(&id, protocol::text("@error.install", json!({"detail": "no game_key"})));
+                    }
+                    Err(e) => {
+                        log!("rom.install {id}: error {} {}", e.code, e.message);
+                        self.install_failed(&id, &e);
+                    }
                 }
                 self.refresh(&id);
             }
@@ -365,17 +381,22 @@ impl App {
                 match result {
                     Ok(v) => {
                         let game_key = v.get("game_key").and_then(Value::as_str).unwrap_or("").to_string();
+                        log!("port.install {name}: installed");
                         let installed =
                             Installed { system: "ports".into(), game_key, upload_id: 0, etag: None, port: Some(name) };
                         self.installed(&id, installed);
                     }
                     // A port installed outside the app is not ours to manage.
                     Err(e) if e.message.to_ascii_lowercase().contains("already") => {
+                        log!("port.install {name}: already installed by PortMaster");
                         self.state.external_ports.insert(name);
                         self.state.save();
                         self.toast(json!("@toast.already_portmaster"), "info");
                     }
-                    Err(e) => self.install_failed(&e),
+                    Err(e) => {
+                        log!("port.install {name}: error {} {}", e.code, e.message);
+                        self.install_failed(&id, &e);
+                    }
                 }
                 self.refresh(&id);
             }
@@ -391,7 +412,10 @@ impl App {
                         self.toast(json!("@toast.removed"), "info");
                         self.ask("rom.list", json!({}), Pending::RomList);
                     }
-                    Err(e) => self.toast(protocol::text("@error.remove", json!({"detail": e.message})), "bad"),
+                    Err(e) => {
+                        log!("remove {id}: error {} {}", e.code, e.message);
+                        self.fail(&id, protocol::text("@error.remove", json!({"detail": e.message})));
+                    }
                 }
                 self.refresh(&id);
             }
@@ -409,16 +433,21 @@ impl App {
         self.toast(protocol::text("@toast.installed", json!({"name": name})), "good");
     }
 
-    fn install_failed(&mut self, e: &RpcError) {
-        let lower = e.message.to_ascii_lowercase();
-        if e.code == protocol::DENIED {
-            self.toast(json!("@error.no_action"), "bad");
-        } else if e.code == protocol::LIMIT || lower.contains("quota") {
-            self.toast(json!("@error.quota"), "bad");
+    /// The launcher's refusal, in its own words unless it is the quota.
+    fn install_failed(&mut self, id: &str, e: &RpcError) {
+        if e.code == protocol::LIMIT || e.message.to_ascii_lowercase().contains("quota") {
+            self.fail(id, json!("@error.quota"));
             self.ask("rom.list", json!({}), Pending::RomList);
         } else {
-            self.toast(protocol::text("@error.install", json!({"detail": e.message})), "bad");
+            self.fail(id, protocol::text("@error.install", json!({"detail": e.message})));
         }
+    }
+
+    /// A failure the user must see: a toast now, and a line on the game's
+    /// detail screen until the next try.
+    fn fail(&mut self, id: &str, text: Value) {
+        self.last_error.insert(id.to_string(), text.clone());
+        self.toast(text, "bad");
     }
 
     /// `rom.list` brings the space this module's games use (ROMs and ports)
@@ -529,7 +558,6 @@ impl App {
             Error::NotFree(_) => "@error.not_free",
             Error::NoFile => "@error.no_file",
             Error::TooLarge => "@error.too_large",
-            Error::TooSlow => "@error.too_slow",
             Error::Cancelled => return,
             Error::Parse(_) | Error::Other(_) => fallback,
         };
@@ -731,6 +759,9 @@ impl App {
         if self.external(id) {
             return (json!("@badge.portmaster"), "good");
         }
+        if self.state.ready.contains_key(id) {
+            return (json!("@badge.ready"), "info");
+        }
         if let Some(port) = self.port(id) {
             return match port.availability.as_str() {
                 "demo" => (json!("@badge.demo"), "muted"),
@@ -869,12 +900,20 @@ impl App {
         } else {
             game.description.clone()
         });
+        if let Some(ready) = self.state.ready.get(id) {
+            let name = ready.file.rsplit('/').next().unwrap_or(&ready.file);
+            facts.push(fact("@fact.downloaded", json!(format!("{name} · {}", human_size(ready.size))), Some("good")));
+        }
+        if let Some(e) = self.last_error.get(id) {
+            facts.push(fact("@fact.error", e.clone(), Some("bad")));
+        }
         screen["facts"] = json!(facts);
         screen["buttons"] = json!(self.buttons(id, game, port.is_some()));
         self.send("screen.show", screen);
     }
 
     fn buttons(&self, id: &str, game: &GameDetail, is_port: bool) -> Vec<Value> {
+        let button = |label: &str, icon: &str, action: &str| json!({"id": "get", "label": label, "icon": icon, "action": action});
         let mut buttons = Vec::new();
         match (self.jobs.get(id), self.state.installed.get(id)) {
             (Some(Job::Downloading(p)), _) => {
@@ -886,14 +925,21 @@ impl App {
             (Some(Job::Removing), _) => buttons.push(json!({"id": "get", "label": "@removing", "icon": "trash-2", "action": "none"})),
             (None, Some(g)) => {
                 if !g.game_key.is_empty() {
-                    buttons.push(json!({"id": "get", "label": "@play", "icon": "play", "action": "play"}));
+                    buttons.push(button("@play", "play", "play"));
                 }
                 buttons.push(json!({"id": "remove", "label": "@remove", "icon": "trash-2", "action": "remove"}));
             }
-                (None, None) if is_port && self.external(id) => {}
-            (None, None) if is_port || game.price.downloadable() => {
-                buttons.push(json!({"id": "get", "label": "@download", "icon": "download", "action": "download"}))
+            (None, None) if is_port && self.external(id) => {}
+            (None, None) if is_port => buttons.push(button("@install", "download", "install")),
+            (None, None) if self.state.ready.contains_key(id) => {
+                buttons.push(button("@install", "download", "install"));
+                buttons.push(json!({"id": "delete", "label": "@delete_download", "icon": "trash-2",
+                                    "action": "delete-download", "key": "x"}));
             }
+            (None, None) if self.state.partial.contains(id) && game.price.downloadable() => {
+                buttons.push(button("@resume_download", "download", "download"))
+            }
+            (None, None) if game.price.downloadable() => buttons.push(button("@download", "download", "download")),
             (None, None) => {}
         }
         buttons.extend(self.qr_button());
@@ -918,27 +964,23 @@ impl App {
 
     // ---- download, install, play, remove ------------------------------------
 
+    /// Step one for ROMs: fetch the file into `HOME/downloads/`.
     fn download(&mut self, id: &str) {
-        if self.jobs.contains_key(id) || self.state.installed.contains_key(id) || self.external(id) {
+        if self.busy_or_done(id) || self.state.ready.contains_key(id) || self.port(id).is_some() {
             return;
         }
         let Some(item) = self.find(id).cloned() else { return };
         if self.hidden_reason(&item).is_some() {
             return;
         }
-        if let Some(port) = self.port(id).cloned() {
-            self.jobs.insert(id.to_string(), Job::Installing(0));
-            self.ask("port.install", json!({"name": port.name}), Pending::PortInstall { id: id.to_string(), name: port.name });
-            self.refresh(id);
-            return;
-        }
         let Some(d) = self.details.get(id) else { return };
         if !d.game.price.downloadable() {
-            self.toast(json!("@error.not_free"), "bad");
+            self.fail(id, json!("@error.not_free"));
             return;
         }
         let enabled: Vec<&'static str> =
             self.settings.chips().into_iter().filter(|c| systems::by_id(c).is_some()).collect();
+        log!("download {id}: start ({})", item.feed.url);
         self.tasks.push(Task::Download {
             id: id.to_string(),
             url: item.feed.url.clone(),
@@ -946,20 +988,68 @@ impl App {
             listed: item.system.clone(),
             enabled,
         });
+        self.last_error.remove(id);
+        self.state.partial.insert(id.to_string());
+        self.state.save();
         self.jobs.insert(id.to_string(), Job::Downloading(0));
         self.refresh(id);
     }
 
     fn downloaded(&mut self, id: &str, result: Result<Downloaded, Error>) {
-        let done = match result {
-            Ok(done) => done,
-            Err(e) => {
-                self.jobs.remove(id);
-                self.error_toast(&e, "@error.download");
-                self.refresh(id);
-                return;
+        self.jobs.remove(id);
+        match result {
+            Ok(done) => {
+                let size = std::fs::metadata(self.home().join(&done.file)).map(|m| m.len()).unwrap_or(0);
+                log!("download {id}: done, {} ({size} bytes) for {}", done.file, done.system);
+                self.state.partial.remove(id);
+                self.state.ready.insert(
+                    id.to_string(),
+                    Ready { file: done.file, system: done.system.to_string(), upload_id: done.upload_id, etag: done.etag, size },
+                );
+                self.state.save();
             }
-        };
+            Err(e) => {
+                log!("download {id}: failed: {e}");
+                // What can be resumed keeps its partial file.
+                if !matches!(e, Error::Offline | Error::Cancelled | Error::RateLimited | Error::Other(_)) {
+                    self.state.partial.remove(id);
+                    self.state.save();
+                }
+                let text = match &e {
+                    Error::Offline => json!("@error.download_offline"),
+                    Error::RateLimited => json!("@error.busy"),
+                    Error::NotFree(_) => json!("@error.not_free"),
+                    Error::NoFile => json!("@error.no_file"),
+                    Error::TooLarge => json!("@error.too_large"),
+                    Error::Cancelled => json!("@error.download_stopped"),
+                    Error::Parse(d) | Error::Other(d) => protocol::text("@error.download", json!({"detail": d})),
+                };
+                self.fail(id, text);
+            }
+        }
+        self.refresh(id);
+    }
+
+    fn busy_or_done(&self, id: &str) -> bool {
+        self.jobs.contains_key(id) || self.state.installed.contains_key(id) || self.external(id)
+    }
+
+    /// Step two: hand the downloaded ROM to the launcher, or, for a port,
+    /// ask the launcher to run PortMaster. Sent at once: the press is the
+    /// user action the launcher requires.
+    fn install(&mut self, id: &str) {
+        if self.busy_or_done(id) {
+            return;
+        }
+        self.last_error.remove(id);
+        if let Some(port) = self.port(id).cloned() {
+            log!("port.install {}: request", port.name);
+            self.jobs.insert(id.to_string(), Job::Installing(0));
+            self.ask("port.install", json!({"name": port.name}), Pending::PortInstall { id: id.to_string(), name: port.name });
+            self.refresh(id);
+            return;
+        }
+        let Some(ready) = self.state.ready.get(id).cloned() else { return };
         let item = self.find(id).cloned();
         let detail = self.details.get(id);
         let title = item.as_ref().map(|i| i.feed.title.clone()).unwrap_or_default();
@@ -972,13 +1062,27 @@ impl App {
             }
         }
         let cover = detail.and_then(|d| d.cover.clone()).or_else(|| self.itch.cache().image(&cover_stem(id)));
-        self.jobs.insert(id.to_string(), Job::Installing(100));
-        self.patch_button(id);
+        log!("rom.install {id}: request {} for {}", ready.file, ready.system);
+        self.jobs.insert(id.to_string(), Job::Installing(0));
         self.ask(
             "rom.install",
-            json!({"system": done.system, "file": done.file, "name": title, "cover": cover, "meta": meta}),
-            Pending::Install { id: id.to_string(), done },
+            json!({"system": ready.system, "file": ready.file, "name": title, "cover": cover, "meta": meta}),
+            Pending::Install { id: id.to_string() },
         );
+        self.refresh(id);
+    }
+
+    fn delete_download(&mut self, id: &str) {
+        if self.jobs.contains_key(id) {
+            return;
+        }
+        if let Some(ready) = self.state.ready.remove(id) {
+            let _ = std::fs::remove_file(self.home().join(&ready.file));
+            self.state.save();
+            log!("download {id}: deleted {}", ready.file);
+            self.toast(json!("@toast.download_deleted"), "info");
+            self.refresh(id);
+        }
     }
 
     fn play(&mut self, id: &str) {

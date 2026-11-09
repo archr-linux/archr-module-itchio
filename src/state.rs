@@ -25,6 +25,18 @@ pub struct Installed {
     pub port: Option<String>,
 }
 
+/// A ROM fully downloaded into `HOME/downloads/`, waiting for "Install".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ready {
+    /// Relative to `HOME`.
+    pub file: String,
+    pub system: String,
+    pub upload_id: u64,
+    #[serde(default)]
+    pub etag: Option<String>,
+    pub size: u64,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
@@ -36,6 +48,12 @@ pub struct State {
     /// has them (installed outside the app; never removed by us).
     #[serde(default)]
     pub external_ports: BTreeSet<String>,
+    /// Downloads finished and not installed yet.
+    #[serde(default)]
+    pub ready: BTreeMap<String, Ready>,
+    /// Downloads started and not finished: their partial file resumes.
+    #[serde(default)]
+    pub partial: BTreeSet<String>,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -45,6 +63,8 @@ impl State {
         let path = home.join("state.json");
         let mut state: State =
             std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        // A download whose file went away is no longer ready.
+        state.ready.retain(|_, r| home.join(&r.file).is_file());
         state.path = path;
         state
     }

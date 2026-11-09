@@ -54,6 +54,18 @@ fn initialize_shows_the_catalog() {
 }
 
 #[test]
+fn footer_counts_the_items_listed() {
+    let mut h = started("count", json!({}));
+    let footer = h.sent("screen.patch").into_iter().rev().find(|p| p["params"]["screen"] == "catalog" && p["params"].get("footer").is_some()).unwrap();
+    assert_eq!(footer["params"]["footer"]["args"]["n"], h.items("catalog").len());
+    // Also after more pages and a hidden-by-filter change.
+    h.send(call("screen.select", json!({"item":OPOSSUM})));
+    h.send(call("event", json!({"name":"settings.changed","data":{"key":"violence","value":false}})));
+    let footer = h.sent("screen.patch").into_iter().rev().find(|p| p["params"]["screen"] == "catalog" && p["params"].get("footer").is_some()).unwrap();
+    assert_eq!(footer["params"]["footer"]["args"]["n"], h.items("catalog").len());
+}
+
+#[test]
 fn every_line_fits_the_protocol_limit() {
     let h = started("limit", json!({"sort": "az"}));
     for m in &h.out {
@@ -136,6 +148,23 @@ fn download_install_play_remove() {
     assert_eq!(h.out[0], json!({"jsonrpc":"2.0","id":9,"result":{}}), "the reply comes first");
     let progress: Vec<&Value> = h.sent("screen.patch").into_iter().filter(|p| p["params"]["target"] == "button:get").collect();
     assert!(progress.iter().any(|p| p["params"]["progress"] == 100));
+    // Step one ends with the file in downloads/ and an Install button.
+    assert!(h.sent("rom.install").is_empty(), "nothing installs without its own press");
+    let detail = h.last("screen.show");
+    let actions: Vec<&str> = detail["params"]["buttons"].as_array().unwrap().iter().map(|b| b["action"].as_str().unwrap()).collect();
+    assert_eq!(actions, ["install", "delete-download"]);
+    assert_eq!(detail["params"]["buttons"][0]["label"], "@install");
+    assert_eq!(detail["params"]["buttons"][1]["key"], "x");
+    assert!(detail["params"]["facts"].as_array().unwrap().contains(
+        &json!({"title":"@fact.downloaded","value":"Opossum Country.gbc · 1 KB","tone":"good"})));
+    let badge = h.sent("screen.patch").into_iter().rev().find(|p| p["params"]["target"] == format!("item:{OPOSSUM}")).unwrap();
+    assert_eq!(badge["params"]["badge"], "@badge.ready");
+
+    // Step two: the press sends rom.install at once.
+    h.clear();
+    h.send(request(13, "action.invoke", json!({"action":"install","context":{"screen":format!("game:{OPOSSUM}")}})));
+    assert_eq!(h.out[0]["id"], 13);
+    assert_eq!(h.out[1]["method"], "rom.install");
     let install = h.last("rom.install");
     assert_eq!(install["params"]["system"], "gbc", ".gbc decides the system");
     assert_eq!(install["params"]["file"], "downloads/Opossum Country.gbc");
@@ -180,23 +209,116 @@ fn download_install_play_remove() {
     h.answer(id, json!({"removed": true}));
     assert_eq!(h.last("screen.toast")["params"]["text"], "@toast.removed");
     assert_eq!(h.last("screen.show")["params"]["buttons"][0]["action"], "download");
+    let state = std::fs::read_to_string(h.home.join("state.json")).unwrap();
+    assert!(!state.contains("Opossum Country.gbc"), "no download left over: {state}");
 }
 
-fn refused_install(name: &str, error: Value) -> Harness {
+/// Opens Opossum Country and downloads it (step one).
+fn downloaded(name: &str) -> Harness {
     let mut h = started(name, json!({}));
     h.send(call("screen.select", json!({"item":OPOSSUM})));
     h.send(request(2, "action.invoke", json!({"action":"download","context":{"item":OPOSSUM}})));
-    let id = h.request_id("rom.install");
-    h.clear();
-    h.send(json!({"jsonrpc":"2.0","id":id,"error":error}));
-    assert_eq!(h.last("screen.show")["params"]["buttons"][0]["action"], "download");
+    assert!(h.home.join("downloads/Opossum Country.gbc").exists());
     h
 }
 
 #[test]
-fn install_without_a_recent_press() {
-    let h = refused_install("denied", json!({"code":-32001,"message":"no user action"}));
-    assert_eq!(h.last("screen.toast")["params"], json!({"text":"@error.no_action","tone":"bad"}));
+fn reopening_offers_install_for_a_finished_download() {
+    let h = downloaded("reopen-ready");
+    let home = h.home.clone();
+    let mut h = Harness::at(home.clone(), Fake::site(), json!({}));
+    h.initialize(json!({}));
+    let item = h.items("catalog").into_iter().find(|i| i["id"] == OPOSSUM).unwrap();
+    assert_eq!(item["badge"], "@badge.ready");
+    h.send(call("screen.select", json!({"item":OPOSSUM})));
+    assert_eq!(h.last("screen.show")["params"]["buttons"][0]["action"], "install");
+    let downloads_before = h.net.urls().iter().filter(|u| u.contains("download_url")).count();
+    h.send(request(3, "action.invoke", json!({"action":"install","context":{"item":OPOSSUM}})));
+    assert_eq!(h.last("rom.install")["params"]["file"], "downloads/Opossum Country.gbc");
+    assert_eq!(h.net.urls().iter().filter(|u| u.contains("download_url")).count(), downloads_before, "no new download");
+}
+
+#[test]
+fn a_vanished_download_is_downloaded_again() {
+    let h = downloaded("vanished");
+    let home = h.home.clone();
+    std::fs::remove_file(home.join("downloads/Opossum Country.gbc")).unwrap();
+    let mut h = Harness::at(home, Fake::site(), json!({}));
+    h.initialize(json!({}));
+    h.send(call("screen.select", json!({"item":OPOSSUM})));
+    assert_eq!(h.last("screen.show")["params"]["buttons"][0]["action"], "download");
+}
+
+#[test]
+fn delete_a_download_not_installed() {
+    let mut h = downloaded("delete");
+    h.send(request(3, "action.invoke", json!({"action":"delete-download","context":{"item":OPOSSUM}})));
+    assert!(!h.home.join("downloads/Opossum Country.gbc").exists());
+    assert_eq!(h.last("screen.toast")["params"]["text"], "@toast.download_deleted");
+    assert_eq!(h.last("screen.show")["params"]["buttons"][0]["action"], "download");
+}
+
+#[test]
+fn an_interrupted_download_offers_resume() {
+    let mut h = started("resume", json!({}));
+    h.send(call("screen.select", json!({"item":OPOSSUM})));
+    // The page is read; then the network goes away mid-flow.
+    h.net.offline.store(true, Ordering::Relaxed);
+    h.clear();
+    h.send(request(2, "action.invoke", json!({"action":"download","context":{"item":OPOSSUM}})));
+    let toast = h.last("screen.toast");
+    assert_eq!(toast["params"], json!({"text":"@error.download_offline","tone":"bad"}));
+    let detail = h.last("screen.show");
+    assert_eq!(detail["params"]["buttons"][0]["action"], "download");
+    assert_eq!(detail["params"]["buttons"][0]["label"], "@resume_download");
+    assert!(detail["params"]["facts"].as_array().unwrap().contains(
+        &json!({"title":"@fact.error","value":"@error.download_offline","tone":"bad"})));
+    // Still offered after reopening the app.
+    let home = h.home.clone();
+    let mut h = Harness::at(home, Fake::site(), json!({}));
+    h.initialize(json!({}));
+    h.send(call("screen.select", json!({"item":OPOSSUM})));
+    assert_eq!(h.last("screen.show")["params"]["buttons"][0]["label"], "@resume_download");
+    // And it finishes; the error line is gone.
+    h.send(request(3, "action.invoke", json!({"action":"download","context":{"item":OPOSSUM}})));
+    let detail = h.last("screen.show");
+    assert_eq!(detail["params"]["buttons"][0]["action"], "install");
+    assert!(detail["params"]["facts"].as_array().unwrap().iter().all(|f| f["title"] != "@fact.error"));
+}
+
+#[test]
+fn a_download_error_gives_its_cause() {
+    let net = Fake::site();
+    let mut h = Harness::new("cause", net, json!({}));
+    h.initialize(json!({}));
+    h.send(call("screen.select", json!({"item":OPOSSUM})));
+    // The file resolver answers 404.
+    h.net.routes.lock().unwrap().retain(|r| !r.prefix.contains("/file/"));
+    h.send(request(2, "action.invoke", json!({"action":"download","context":{"item":OPOSSUM}})));
+    let toast = h.last("screen.toast");
+    assert_eq!(toast["params"]["text"]["key"], "@error.download");
+    assert!(toast["params"]["text"]["args"]["detail"].as_str().unwrap().contains("HTTP 404"));
+}
+
+fn refused_install(name: &str, error: Value) -> Harness {
+    let mut h = downloaded(name);
+    h.send(request(3, "action.invoke", json!({"action":"install","context":{"item":OPOSSUM}})));
+    let id = h.request_id("rom.install");
+    h.clear();
+    h.send(json!({"jsonrpc":"2.0","id":id,"error":error}));
+    let detail = h.last("screen.show");
+    assert_eq!(detail["params"]["buttons"][0]["action"], "install", "the file stays for another try");
+    assert!(h.home.join("downloads/Opossum Country.gbc").exists());
+    assert!(detail["params"]["facts"].as_array().unwrap().iter().any(|f| f["title"] == "@fact.error" && f["tone"] == "bad"));
+    h
+}
+
+#[test]
+fn install_refused_shows_the_launchers_words() {
+    // The launcher bug seen on the R36S: -32001 with its own reason.
+    let h = refused_install("denied", json!({"code":-32001,"message":"not a games folder"}));
+    assert_eq!(h.last("screen.toast")["params"],
+        json!({"text":{"key":"@error.install","args":{"detail":"not a games folder"}},"tone":"bad"}));
 }
 
 #[test]
@@ -312,7 +434,7 @@ fn portmaster_chip_and_install() {
     assert!(detail["params"]["facts"].as_array().unwrap().contains(&json!({"title":"@fact.porter","value":"tabreturn"})));
     assert!(detail["params"]["text"].as_str().unwrap().starts_with("Nara the frog"));
     h.clear();
-    h.send(request(4, "action.invoke", json!({"action":"download","context":{"item":"port:100liljumps.zip"}})));
+    h.send(request(4, "action.invoke", json!({"action":"install","context":{"item":"port:100liljumps.zip"}})));
     // Sent with the reply to the press, before any network work (5 s rule).
     assert_eq!(h.out[0]["id"], 4);
     assert_eq!(h.out[1]["method"], "port.install");
@@ -333,9 +455,8 @@ fn portmaster_chip_and_install() {
 
 #[test]
 fn installed_games_follow_the_launchers_list() {
-    let mut h = started("list", json!({}));
-    h.send(call("screen.select", json!({"item":OPOSSUM})));
-    h.send(request(2, "action.invoke", json!({"action":"download","context":{"item":OPOSSUM}})));
+    let mut h = downloaded("list");
+    h.send(request(3, "action.invoke", json!({"action":"install","context":{"item":OPOSSUM}})));
     let id = h.request_id("rom.install");
     h.answer(id, json!({"game_key":"gbc/Opossum Country.gbc"}));
 
@@ -388,7 +509,7 @@ fn a_port_already_installed_by_portmaster() {
     let mut h = started("external", json!({}));
     h.send(call("screen.chip", json!({"screen":"catalog","chip":"ports"})));
     h.send(call("screen.select", json!({"item":"port:6feetunder.zip"})));
-    h.send(request(2, "action.invoke", json!({"action":"download","context":{"item":"port:6feetunder.zip"}})));
+    h.send(request(2, "action.invoke", json!({"action":"install","context":{"item":"port:6feetunder.zip"}})));
     let id = h.request_id("port.install");
     h.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"already installed by PortMaster"}}));
     assert_eq!(h.last("screen.toast")["params"]["text"], "@toast.already_portmaster");
@@ -407,7 +528,7 @@ fn a_port_already_installed_by_portmaster() {
     let item = h.items("catalog").into_iter().find(|i| i["id"] == "port:6feetunder.zip").unwrap();
     assert_eq!(item["badge"], "@badge.portmaster");
     h.send(request(3, "action.invoke", json!({"action":"remove","context":{"item":"port:6feetunder.zip"}})));
-    h.send(request(4, "action.invoke", json!({"action":"download","context":{"item":"port:6feetunder.zip"}})));
+    h.send(request(4, "action.invoke", json!({"action":"install","context":{"item":"port:6feetunder.zip"}})));
     assert!(h.sent("port.remove").is_empty() && h.sent("port.install").is_empty());
 }
 
@@ -419,5 +540,6 @@ fn a_port_whose_itch_page_cannot_be_read() {
     let detail = h.last("screen.show");
     assert!(detail["params"]["text"].as_str().unwrap().len() > 10, "PortMaster's description");
     assert!(detail["params"]["facts"].as_array().unwrap().iter().any(|f| f["title"] == "@fact.porter"));
-    assert_eq!(detail["params"]["buttons"][0]["action"], "download");
+    assert_eq!(detail["params"]["buttons"][0]["action"], "install");
+    assert_eq!(detail["params"]["buttons"][0]["label"], "@install");
 }

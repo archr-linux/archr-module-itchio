@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -38,11 +38,22 @@ pub enum Error {
     NoFile,
     TooLarge,
     Cancelled,
-    /// The download outlived `deadline`: the launcher's install permission
-    /// from the user's press would have expired. The partial file stays and
-    /// the next press resumes it.
-    TooSlow,
     Other(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Error::Offline => f.write_str("offline"),
+            Error::RateLimited => f.write_str("rate limited by itch.io"),
+            Error::Parse(d) => write!(f, "unexpected answer: {d}"),
+            Error::NotFree(d) => write!(f, "not free: {d}"),
+            Error::NoFile => f.write_str("no file for an enabled system"),
+            Error::TooLarge => f.write_str("file too large"),
+            Error::Cancelled => f.write_str("cancelled"),
+            Error::Other(d) => f.write_str(d),
+        }
+    }
 }
 
 impl From<NetError> for Error {
@@ -124,6 +135,20 @@ impl Itch {
         T: Serialize + DeserializeOwned,
         F: FnOnce() -> Result<T, Error>,
     {
+        let result = self.cached_inner(rel, age, fetch);
+        match &result {
+            Ok(f) if f.offline => crate::log!("{rel}: offline, served from the cache"),
+            Ok(_) => {}
+            Err(e) => crate::log!("{rel}: {e}"),
+        }
+        result
+    }
+
+    fn cached_inner<T, F>(&self, rel: &str, age: Duration, fetch: F) -> Result<Fetched<T>, Error>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnOnce() -> Result<T, Error>,
+    {
         let hit = self.cache.read(rel, age);
         let stale = match hit {
             Some(h) => match serde_json::from_str::<T>(&h.text) {
@@ -154,6 +179,7 @@ impl Itch {
         self.cached(&rel, cache::LIST_AGE, || {
             let xml = self.text(Request::get(&url), MAX_PAGE)?;
             let items = feed::parse(&xml).map_err(Error::Parse)?;
+            crate::log!("feed {url}: {} games", items.len());
             Ok(items.into_iter().map(|feed| Item { system: src.system.to_string(), feed }).collect())
         })
     }
@@ -169,6 +195,7 @@ impl Itch {
         let rel = format!("games/{}.json", cache::key(id));
         self.cached(&rel, cache::DETAIL_AGE, || {
             let page = self.text(Request::get(url), MAX_PAGE)?;
+            crate::log!("game page {url}");
             game::parse(&page).map_err(Error::Parse)
         })
     }
@@ -182,7 +209,9 @@ impl Itch {
     pub fn ports(&self) -> Result<Fetched<Vec<Port>>, Error> {
         self.cached("ports.json", cache::PORTS_AGE, || {
             let json = self.text(Request::get(ports::CATALOG_URL), ports::MAX_CATALOG)?;
-            ports::parse(&json).map_err(Error::Parse)
+            let ports = ports::parse(&json).map_err(Error::Parse)?;
+            crate::log!("PortMaster catalog: {} itch.io ports", ports.len());
+            Ok(ports)
         })
     }
 
@@ -207,7 +236,6 @@ impl Itch {
     /// Runs the free download flow (see `download.rs`) and leaves a ROM in
     /// `HOME/downloads/`. A cancelled download keeps its partial file and
     /// resumes next time.
-    #[allow(clippy::too_many_arguments)] // the flow's inputs, all plain values
     pub fn download(
         &self,
         game_url: &str,
@@ -215,7 +243,6 @@ impl Itch {
         listed: &str,
         enabled: &dyn Fn(&str) -> bool,
         cancel: &AtomicBool,
-        deadline: Instant,
         progress: &mut dyn FnMut(u8),
     ) -> Result<Downloaded, Error> {
         let form = [("csrf_token", csrf.unwrap_or("")), ("suggested_amount", "0")];
@@ -247,7 +274,8 @@ impl Itch {
                 }
             };
             let part = downloads.join(format!(".{}.part", upload.id));
-            let etag = self.fetch(&cdn, &part, cancel, deadline, progress)?;
+            crate::log!("download {game_url}: upload {} ({})", upload.id, upload.name);
+            let etag = self.fetch(&cdn, &part, cancel, progress)?;
             let _ = fs::remove_file(part.with_extension("etag"));
             let (name, system) = match system {
                 Some(system) => {
@@ -284,7 +312,6 @@ impl Itch {
         url: &str,
         part: &Path,
         cancel: &AtomicBool,
-        deadline: Instant,
         progress: &mut dyn FnMut(u8),
     ) -> Result<Option<String>, Error> {
         let etag_path = part.with_extension("etag");
@@ -324,9 +351,6 @@ impl Itch {
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Error::Cancelled);
-                }
-                if Instant::now() >= deadline {
-                    return Err(Error::TooSlow);
                 }
                 let n = body.read(&mut buf).map_err(|_| Error::Offline)?;
                 if n == 0 {
