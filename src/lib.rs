@@ -2,10 +2,15 @@
 //! with itch.io). The launcher draws the screens; this process describes
 //! them in JSON lines and does the network work.
 
+pub mod cache;
+pub mod catalog;
 pub mod download;
 pub mod feed;
 pub mod game;
 pub mod html;
+pub mod http;
+pub mod itch;
 pub mod ports;
+pub mod settings;
 pub mod systems;
 pub mod zip;
