@@ -1,0 +1,10 @@
+# Static aarch64 binary: musl and its start files come with the Rust
+# target, rust-lld links them, and clang builds ring's C/assembly.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes", "-C", "target-feature=+crt-static"]
+
+[env]
+CC_aarch64_unknown_linux_musl = "clang"
+CFLAGS_aarch64_unknown_linux_musl = "--target=aarch64-linux-musl"
+AR_aarch64_unknown_linux_musl = "llvm-ar"
