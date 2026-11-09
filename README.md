@@ -163,9 +163,6 @@ Log: uma linha por passo no stderr (feeds, páginas, início, fim e falha de
 cada download com a causa, pedidos de instalação e o código da resposta):
 `journalctl -u 'archr-mod-itchio*'`.
 
-TODO: `preview.png` (640×480) para a Loja, quando o launcher desenhar as
-telas do app.
-
 ## Build
 
 ```
