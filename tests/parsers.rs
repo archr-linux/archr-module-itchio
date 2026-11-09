@@ -143,3 +143,11 @@ fn portmaster_skips_other_architectures() {
     let any = json.replace(r#"["x86_64"]"#, "null");
     assert_eq!(ports::parse(&any).unwrap().len(), 1);
 }
+
+#[test]
+fn description_controls_table_reads_as_lines() {
+    let g = game::parse(&fixture("game-opossum-country.html")).unwrap();
+    assert!(g.description.contains("Keyboard: Game Boy\nENTER: START\nZ: A\nX: B"), "{}", g.description);
+    assert!(!g.description.contains("\n\n\n"));
+    assert!(g.description.contains("Art & Game Design by Ben Jelter"));
+}

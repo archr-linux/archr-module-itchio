@@ -108,51 +108,76 @@ pub fn inner<'a>(html: &'a str, start: usize, name: &str) -> &'a str {
     &html[start..]
 }
 
-/// Plain text of an HTML fragment: tags removed, block ends become line
-/// breaks, entities decoded, runs of blank lines collapsed.
+/// Marks a table cell boundary while converting; never in real text.
+const CELL: char = '\u{1}';
+
+/// Plain text of an HTML fragment for a screen that shows no markup:
+/// paragraphs and headings are separated by a blank line; `<br>` and list
+/// items start a new line; a table row is one line with its cells joined
+/// by ": " ("ENTER: START"); scripts and styles are dropped; entities are
+/// decoded and runs of blank lines collapse to one.
 pub fn to_text(fragment: &str) -> String {
     let mut out = String::with_capacity(fragment.len());
     let mut rest = fragment;
+    let mut cells_in_row = 0usize;
+    let mut in_cell = false;
+    // Line ends in the source are only whitespace in HTML.
+    let push_text = |out: &mut String, t: &str| out.extend(t.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }));
     while let Some(lt) = rest.find('<') {
-        out.push_str(&rest[..lt]);
+        push_text(&mut out, &rest[..lt]);
         let Some(gt) = rest[lt..].find('>') else {
             rest = "";
             break;
         };
-        let tag = rest[lt + 1..lt + gt].trim_start_matches('/').to_ascii_lowercase();
-        let tag_name = tag.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
-        let skip_to = match tag_name {
-            "script" | "style" if !rest[lt + 1..].starts_with('/') => {
-                let close = rest[lt..].to_ascii_lowercase().find(&format!("</{tag_name}"));
-                Some(close.and_then(|c| rest[lt + c..].find('>').map(|g| lt + c + g)).unwrap_or(rest.len() - 1))
-            }
-            _ => None,
-        };
         let closing = rest[lt + 1..].starts_with('/');
-        match tag_name {
-            "li" if !closing => out.push_str("\n• "),
-            "br" | "p" | "div" | "h1" | "h2" | "h3" | "h4" | "tr" | "ul" | "ol" => out.push('\n'),
+        let tag = rest[lt + 1..lt + gt].trim_start_matches('/').to_ascii_lowercase();
+        let name = tag.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
+        let mut next = lt + gt + 1;
+        match (name, closing) {
+            ("script" | "style", false) => {
+                let close = rest[lt..].to_ascii_lowercase().find(&format!("</{name}"));
+                next = close.and_then(|c| rest[lt + c..].find('>').map(|g| lt + c + g + 1)).unwrap_or(rest.len());
+            }
+            ("td" | "th", false) => {
+                if cells_in_row > 0 {
+                    out.push(CELL);
+                }
+                cells_in_row += 1;
+                in_cell = true;
+            }
+            ("td" | "th", true) => in_cell = false,
+            ("tr", false) => {
+                out.push('\n');
+                cells_in_row = 0;
+                in_cell = false;
+            }
+            ("table", _) => out.push_str("\n\n"),
+            ("br", _) if in_cell => out.push(' '),
+            ("br", _) => out.push('\n'),
+            ("li", false) => out.push_str("\n• "),
+            ("p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "blockquote" | "pre", _) => {
+                out.push_str("\n\n")
+            }
             _ => {}
         }
-        rest = match skip_to {
-            Some(p) => &rest[p + 1..],
-            None => &rest[lt + gt + 1..],
-        };
+        rest = &rest[next.min(rest.len())..];
     }
-    out.push_str(rest);
+    push_text(&mut out, rest);
     let decoded = decode_entities(&out);
     let mut text = String::with_capacity(decoded.len());
-    let mut blank = 0;
+    let mut blank = false;
     for line in decoded.lines() {
-        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let words = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cells: Vec<&str> = words.split(CELL).map(str::trim).filter(|c| !c.is_empty()).collect();
+        let line = cells.join(": ");
         if line.is_empty() {
-            blank += 1;
+            blank = true;
             continue;
         }
         if !text.is_empty() {
-            text.push_str(if blank > 0 { "\n\n" } else { "\n" });
+            text.push_str(if blank { "\n\n" } else { "\n" });
         }
-        blank = 0;
+        blank = false;
         text.push_str(&line);
     }
     text
@@ -241,6 +266,18 @@ mod tests {
     fn text_from_fragment() {
         let t = to_text("<p>Hello&nbsp;<b>world</b> &amp; you</p><p></p><ul><li>one</li><li>two</li></ul><script>x()</script>");
         assert_eq!(t, "Hello world & you\n\n• one\n• two");
+    }
+
+    #[test]
+    fn tables_become_one_line_per_row() {
+        let html = "<p>Controls:</p><table><tbody><tr><td><strong>Keyboard</strong></td><td><strong>Game Boy</strong><br></td></tr>\
+                    <tr><td>ENTER</td><td>START</td></tr><tr><td>Z</td><td></td><td>A</td></tr></tbody></table><p>Art by Ben<br>and Dana</p><p><br></p>";
+        assert_eq!(to_text(html), "Controls:\n\nKeyboard: Game Boy\nENTER: START\nZ: A\n\nArt by Ben\nand Dana");
+    }
+
+    #[test]
+    fn blank_runs_collapse_to_one() {
+        assert_eq!(to_text("a<br><br><br><br>b<div><div><p>c</p></div></div>"), "a\n\nb\n\nc");
     }
 
     #[test]
