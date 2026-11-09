@@ -1059,7 +1059,9 @@ impl App {
                 facts.push(fact("@fact.genre", json!(g), None));
             }
             if !game.price.downloadable() {
-                facts.push(fact("@fact.buy", json!("@fact.buy_phone"), Some("info")));
+                // Bought on the site; the address, until the launcher draws QR codes.
+                let address = item.feed.url.trim_start_matches("https://").to_string();
+                facts.push(fact("@fact.buy", json!(address), Some("info")));
             }
         }
         screen["subtitle"] = json!(subtitle.join(" · "));
@@ -1280,7 +1282,7 @@ fn port_item(p: &Port) -> Item {
             url: p.itch_url.clone(),
             title: p.title.clone(),
             summary: p.porters.join(", "),
-            image: None,
+            image: p.picture.clone(),
             price_cents: u32::from(p.availability == "paid"),
             currency: String::new(),
             published: p.updated.clone(),

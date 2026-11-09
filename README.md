@@ -57,11 +57,16 @@ launcher, com o tema do usuário. Especificação:
 - **Falhas** aparecem num aviso e numa linha "Última tentativa" no detalhe,
   com o motivo (o do launcher, quando é ele que recusa), e vão para o log.
 - **PortMaster**: jogos do itch.io que o catálogo público do PortMaster
-  marca como prontos para rodar (`rtr`) em aarch64. O módulo não baixa nem
-  grava nada de port: o botão é **Instalar** (um passo só) e pede
-  `port.install` no mesmo instante do aperto (o launcher exige até 5 s);
-  o launcher roda o instalador do próprio
-  PortMaster. Um port que o usuário já instalou pelo PortMaster aparece como
+  marca como prontos para rodar (`rtr`) em aarch64. A capa na lista é a
+  imagem do próprio catálogo do PortMaster (o arquivo `attr.image` na pasta
+  do port no repositório `PortMaster-New`), sem pedir a página de cada jogo
+  ao itch.io; o detalhe lê a página do itch.io para as capturas e as
+  marcações de conteúdo. O módulo não baixa nem grava nada de port:
+  o botão é **Instalar** (um passo só) e pede `port.install` no mesmo
+  instante do aperto (o launcher exige até 5 s); o launcher roda o
+  instalador do próprio PortMaster e manda o progresso (`port.progress`).
+  **Remover** pede `port.remove`; o launcher pergunta. Um port que o
+  usuário já instalou pelo PortMaster aparece como
   "Já instalado pelo PortMaster", sem Remover. Sem a página do itch.io, o
   detalhe do port sai só com os dados do PortMaster.
 - **Espaço**: ROMs e ports contam na cota de 2 GiB do módulo; a página de
@@ -74,9 +79,9 @@ launcher, com o tema do usuário. Especificação:
 
 | linha | padrão | efeito |
 |---|---|---|
-| Conteúdo adulto | desligado | mostra jogos que o autor marcou como adultos; para ligar o app pergunta "Tenho 18 anos ou mais e quero ver conteúdo adulto" |
+| Conteúdo adulto | desligado | mostra jogos que o autor marcou como adultos; ao ligar, o app pergunta "Tenho 18 anos ou mais e quero ver conteúdo adulto" e só com "sim" passa a mostrá-los (um "não" desliga o ajuste de novo). A resposta fica guardada; desligar o ajuste, no app ou antes de abri-lo, esquece a resposta |
 | Violência e terror | ligado | jogos com tags de violência intensa ou terror |
-| Jogos pagos | ligado | lista também jogos à venda (comprar pelo QR no celular) |
+| Jogos pagos | ligado | lista também jogos à venda; o detalhe mostra o endereço da página para comprar no itch.io |
 | Ordem | Populares | ordem inicial do catálogo |
 | Sistemas mostrados | todos | quais chips aparecem |
 | Apagar capas e listas guardadas | — | limpa `HOME/cache` |
@@ -85,6 +90,20 @@ Os filtros seguem as marcações dos autores no itch.io (o aviso 18+ da
 página, as tags) e podem faltar: um jogo só some quando o autor o marcou.
 Os feeds comuns do itch.io já deixam de fora os jogos adultos; com o ajuste
 ligado (e a idade confirmada) entram os feeds `nsfw/`.
+
+## Permissões (API 4)
+
+| no `module.toml` | para quê |
+|---|---|
+| `[app]` (`home = "catalog"`) | o item **Itch.io** no carrossel e as telas do app |
+| `net = true` | itch.io (listas, páginas, downloads, imagens), o catálogo do PortMaster e as imagens dele no GitHub |
+| `install = ["gb", "gbc", "gba", "nes", "megadrive", "pico-8", "ports"]` | `rom.install`/`rom.remove` nesses seis sistemas e `port.install`/`port.remove`, só para jogos que o próprio módulo instalou; ROMs e ports contam na cota de 2 GiB do módulo |
+| `launch = true` | **Jogar** um jogo instalado (`game.launch`) |
+
+Nenhuma leitura da pasta de ROMs nem da biblioteca: o módulo só sabe o que
+ele mesmo instalou (`rom.list`, `port.list`). Toda instalação e remoção
+passa pelo launcher, logo depois de um aperto do usuário no app; remover
+sempre passa pela pergunta do launcher.
 
 ## Como fala com o itch.io
 
@@ -110,11 +129,12 @@ Tudo verificado no site em 2026-11-09, com páginas salvas em
 - Respeito ao site: `User-Agent: ArchR-Itchio/<versão> (+https://arch-r.io)`,
   um pedido a cada 2 s ao itch.io, o cookie de sessão do próprio site
   guardado (sem ele o itch.io responde 429 rápido), espera e nova tentativa
-  em 429; imagens de `img.itch.zone` com 250 ms entre pedidos; e cache:
+  em 429; imagens (`img.itch.zone` e as do PortMaster no GitHub) com 250 ms
+  entre pedidos; e cache:
   listas 6 h, páginas 24 h, catálogo do PortMaster 24 h, imagens 30 dias.
   Feeds `nsfw/` só com o conteúdo adulto ligado e a idade confirmada; abrir
   o app com o ajuste desligado esquece uma confirmação antiga.
-- O cache das páginas lidas leva o número do formato (`cache/v2/`): quando
+- O cache das páginas lidas leva o número do formato (`cache/v3/`): quando
   um parser muda o que guarda, o número sobe e as páginas antigas são lidas
   de novo em vez de mostrar o resultado velho. Capas e capturas não mudam.
 
@@ -212,10 +232,13 @@ GBC, GBA, NES, Mega Drive and PICO-8, plus itch.io games that run through
 PortMaster. The module only describes screens (JSON lines over
 stdin/stdout); the launcher draws them. It downloads free and
 pay-what-you-want games with itch.io's own download flow, keeps only files
-whose extension fits a system (taking the ROM out of a zip), resumes
-interrupted downloads, and hands the ROM to the launcher with `rom.install`.
-PortMaster ports are installed by the launcher (`port.install`); the module
-only reads PortMaster's public catalog. Adult content is off by default and
+whose extension fits a system (taking the ROM out of a zip), and resumes
+interrupted downloads. Installing is a second press ("Install"), which sends
+`rom.install` to the launcher; removing goes through the launcher's own
+question (`rom.remove`/`port.remove`). PortMaster ports are installed by the
+launcher (`port.install`); the module only reads PortMaster's public catalog
+and uses its pictures as list covers. Permissions: `[app]`, `net`,
+`install` (the six systems and `ports`, 2 GiB quota) and `launch`. Adult content is off by default and
 turns on only after an age confirmation; violence/horror and paid games are
 on by default. Built as a static aarch64 musl binary with `ureq`/`rustls`,
 `serde_json`, `quick-xml`, `miniz_oxide` and `base64`. The itch.io site flow

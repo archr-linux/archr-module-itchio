@@ -100,7 +100,7 @@ pub struct Net {
 
 /// Between two requests to itch.io itself (feeds, pages, downloads).
 const PAGE_GAP: Duration = Duration::from_secs(2);
-/// Between two images from `img.itch.zone`, its static image server.
+/// Between two images (`img.itch.zone`, GitHub's raw files).
 const IMAGE_GAP: Duration = Duration::from_millis(250);
 
 const RETRY_WAITS: [u64; 2] = [5, 15];
@@ -125,8 +125,9 @@ impl Net {
             .unwrap_or(false)
     }
 
+    /// Image servers: itch.io's, and PortMaster's pictures on GitHub.
     fn is_image(url: &str) -> bool {
-        url.starts_with("https://img.itch.zone/")
+        url.starts_with("https://img.itch.zone/") || url.starts_with("https://raw.githubusercontent.com/")
     }
 
     fn wait_turn(slot: &Mutex<Option<Instant>>, gap: Duration) {

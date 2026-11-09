@@ -305,3 +305,23 @@ fn cached_pages_come_before_the_network() {
     assert!(events.iter().any(|(k, n)| *k == "part" && *n > 0), "then the refreshed pages");
     assert_eq!(events.last().unwrap().0, "end");
 }
+
+#[test]
+fn port_covers_come_from_portmaster_not_from_itch_pages() {
+    let mut h = Harness::new("port-covers", Fake::site(), json!({}));
+    h.initialize(json!({}));
+    h.send(call("screen.chip", json!({"screen":"catalog","chip":"ports"})));
+    let pages_before = h.net.urls().iter().filter(|u| u.contains(".itch.io/")).count();
+    h.send(call("screen.visible", json!({"screen":"catalog","from":0,"to":2})));
+    let pictures: Vec<String> =
+        h.net.urls().into_iter().filter(|u| u.starts_with("https://raw.githubusercontent.com/PortsMaster/")).collect();
+    assert_eq!(pictures.len(), 3);
+    assert!(pictures.contains(&"https://raw.githubusercontent.com/PortsMaster/PortMaster-New/main/ports/100liljumps/screenshot.png".to_string()));
+    assert_eq!(h.net.urls().iter().filter(|u| u.contains(".itch.io/")).count(), pages_before, "no itch.io page per port");
+    let patched = h.sent("screen.patch").into_iter().filter(|p| p["params"]["target"] == "item:port:100liljumps.zip" && p["params"]["image"].is_string()).count();
+    assert_eq!(patched, 1);
+    // Back on the chip later: the covers come with the items.
+    h.send(call("screen.chip", json!({"screen":"catalog","chip":"gb"})));
+    h.send(call("screen.chip", json!({"screen":"catalog","chip":"ports"})));
+    assert!(h.items("catalog").iter().all(|i| i["image"].is_string()));
+}

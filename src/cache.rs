@@ -15,8 +15,9 @@ pub const IMAGE_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Version of what we write from parsed pages (lists, game pages, the
 /// PortMaster catalog). Raise it whenever a parser changes what it keeps,
 /// so pages cached by an older version are read again instead of showing
-/// the old result. 2: descriptions with table rows as lines.
-pub const FORMAT: u32 = 2;
+/// the old result. 2: descriptions with table rows as lines; 3: ports carry
+/// PortMaster's picture.
+pub const FORMAT: u32 = 3;
 
 /// Where parsed data of the current format lives, under `HOME/cache`.
 pub fn data(rel: &str) -> String {

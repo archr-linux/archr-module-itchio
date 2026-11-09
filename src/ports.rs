@@ -13,6 +13,10 @@ use crate::feed;
 
 pub const CATALOG_URL: &str = "https://github.com/PortsMaster/PortMaster-New/releases/latest/download/ports.json";
 
+/// Each port's folder in PortMaster's repository holds the catalog's
+/// picture (`attr.image`): one small file, the list cover of a port.
+const PICTURES: &str = "https://raw.githubusercontent.com/PortsMaster/PortMaster-New/main/ports/";
+
 /// The catalog is about 2.5 MB; refuse anything far bigger.
 pub const MAX_CATALOG: u64 = 16 * 1024 * 1024;
 
@@ -33,6 +37,8 @@ pub struct Port {
     pub requirements: Vec<String>,
     pub size: u64,
     pub updated: String,
+    /// PortMaster's picture of the port (its cover, else its screenshot).
+    pub picture: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +75,24 @@ struct Attr {
     reqs: Vec<String>,
     #[serde(default, deserialize_with = "or_default")]
     arch: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "or_default")]
+    image: Image,
+}
+
+#[derive(Deserialize, Default)]
+struct Image {
+    #[serde(default, deserialize_with = "or_default")]
+    covers: Vec<String>,
+    #[serde(default, deserialize_with = "or_default")]
+    screenshot: Option<String>,
+}
+
+/// `<folder>/<file>` in PortMaster's repository, for plain names only.
+fn picture_url(name: &str, image: &Image) -> Option<String> {
+    let folder = name.strip_suffix(".zip").unwrap_or(name);
+    let file = image.covers.first().or(image.screenshot.as_ref())?;
+    let plain = |s: &str| !s.is_empty() && !s.starts_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    (plain(folder) && plain(file)).then(|| format!("{PICTURES}{folder}/{file}"))
 }
 
 #[derive(Deserialize)]
@@ -115,6 +139,7 @@ pub fn parse(json: &str) -> Result<Vec<Port>, String> {
                 .or_else(|| find_itch_link(a.inst.as_deref().unwrap_or("")))?;
             let itch_url = itch_url.trim_end_matches('/').to_string();
             Some(Port {
+                picture: picture_url(&name, &a.image),
                 itch_id: feed::game_id(&itch_url)?,
                 title: if a.title.is_empty() { name.trim_end_matches(".zip").to_string() } else { a.title },
                 name,
@@ -152,6 +177,20 @@ fn find_itch_link(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures() {
+        let image = |covers: &[&str], shot: Option<&str>| Image {
+            covers: covers.iter().map(|s| s.to_string()).collect(),
+            screenshot: shot.map(str::to_string),
+        };
+        let base = "https://raw.githubusercontent.com/PortsMaster/PortMaster-New/main/ports/";
+        assert_eq!(picture_url("a.zip", &image(&["cover.png"], Some("screenshot.png"))), Some(format!("{base}a/cover.png")));
+        assert_eq!(picture_url("a.zip", &image(&[], Some("screenshot.jpg"))), Some(format!("{base}a/screenshot.jpg")));
+        assert_eq!(picture_url("a.zip", &image(&[], None)), None);
+        assert_eq!(picture_url("a.zip", &image(&["../x.png"], None)), None);
+        assert_eq!(picture_url("../a.zip", &image(&["c.png"], None)), None);
+    }
 
     #[test]
     fn links_in_text() {

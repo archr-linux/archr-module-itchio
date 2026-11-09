@@ -76,6 +76,7 @@ impl Fake {
         f.route(Method::Get, "https://itch.io/games/made-with-pico-8.xml", fixture_bytes("feed-pico-8.xml"));
         f.route(Method::Get, "https://itch.io/games/", EMPTY_FEED);
         f.route(Method::Get, "https://img.itch.zone/", PNG);
+        f.route(Method::Get, "https://raw.githubusercontent.com/PortsMaster/", PNG);
         f.route(Method::Get, "https://github.com/PortsMaster/", fixture_bytes("ports-slice.json"));
         f.route(Method::Get, "https://benjelter.itch.io/opossum-country/download/", fixture_bytes("download-opossum-country.html"));
         f.route(Method::Get, "https://benjelter.itch.io/opossum-country", fixture_bytes("game-opossum-country.html"));
