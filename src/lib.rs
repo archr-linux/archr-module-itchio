@@ -2,4 +2,6 @@
 //! with itch.io). The launcher draws the screens; this process describes
 //! them in JSON lines and does the network work.
 
+pub mod feed;
+pub mod game;
 pub mod html;
