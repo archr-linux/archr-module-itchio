@@ -18,11 +18,21 @@ launcher, com o tema do usuário. Especificação:
 ## O que faz
 
 - **Catálogo** com chips Todos, GB, GBC, GBA, NES, Mega Drive, PICO-8 e
-  PortMaster (L/R), ordem Populares, Novos ou A-Z (X), mais páginas ao
-  chegar no fim, capas em `HOME/cache`.
-- **Busca** (SELECT) nos títulos e resumos das primeiras páginas de cada
-  lista e no catálogo do PortMaster.
-- **Detalhe**: capa, capturas (L/R), autor, ano, preço (grátis, "pague quanto
+  PortMaster (L/R), ordem Populares, Novos ou A-Z (X). Carrega por página:
+  ao abrir, só a primeira página de cada lista do chip, intercaladas (em
+  Populares cada lista dá a vez; em Novos por data; em A-Z por nome, dentro
+  das páginas carregadas, porque o itch.io não ordena por nome); a página
+  seguinte só quando o usuário chega perto do fim (`screen.more`), e só das
+  listas cuja última página veio cheia.
+- **Capas** só das linhas à vista: o launcher manda `screen.visible {from,
+  to}` e o módulo busca as capas de `from - 8` a `to + 16`, as visíveis
+  primeiro; quando a janela muda, as buscas da janela antiga param. Capas já
+  guardadas em `HOME/cache` vão junto com o item, sem pedido.
+- **Busca** (SELECT) nos títulos e resumos das páginas já guardadas de cada
+  lista (a primeira página de uma lista nunca carregada é buscada) e no
+  catálogo do PortMaster.
+- **Detalhe**: capa, capturas (L/R, uma por vez: a mostrada e a seguinte),
+  autor, ano, preço (grátis, "pague quanto
   quiser" ou pago), tamanho, gênero e descrição; botões **Baixar**, **Jogar** e
   **Remover** (o launcher pergunta antes de remover). O botão **Página no
   itch.io** (QR) só aparece quando o launcher anuncia `screen.qr` em
@@ -94,8 +104,25 @@ Tudo verificado no site em 2026-11-09, com páginas salvas em
 - Respeito ao site: `User-Agent: ArchR-Itchio/<versão> (+https://arch-r.io)`,
   um pedido a cada 2 s ao itch.io, o cookie de sessão do próprio site
   guardado (sem ele o itch.io responde 429 rápido), espera e nova tentativa
-  em 429, e cache: listas 6 h, páginas 24 h, catálogo do PortMaster 24 h,
-  imagens 30 dias.
+  em 429; imagens de `img.itch.zone` com 250 ms entre pedidos; e cache:
+  listas 6 h, páginas 24 h, catálogo do PortMaster 24 h, imagens 30 dias.
+  Feeds `nsfw/` só com o conteúdo adulto ligado e a idade confirmada; abrir
+  o app com o ajuste desligado esquece uma confirmação antiga.
+- O cache das páginas lidas leva o número do formato (`cache/v2/`): quando
+  um parser muda o que guarda, o número sobe e as páginas antigas são lidas
+  de novo em vez de mostrar o resultado velho. Capas e capturas não mudam.
+
+## Processo
+
+- O trabalho de rede roda em 4 threads fixas com uma fila (as do usuário na
+  frente, as capas atrás): o sandbox permite 32 tarefas no total, e uma
+  thread por tarefa estourava esse limite com troca rápida de chips (o
+  `spawn` falhava e o app abortava).
+- Uma lista que deixou de ser mostrada (outro chip, outra ordem) para no
+  próximo pedido; o resultado que chega atrasado é ignorado.
+- Pânico: uma linha no log (`panic in <thread> at <arquivo:linha>: …`); uma
+  tarefa que entra em pânico perde só o próprio trabalho (o app recebe a
+  falha, nada fica "Baixando…" para sempre) e o app continua.
 
 ## Arquivos
 
@@ -125,7 +152,8 @@ Binário estático (musl), sem depender da glibc da imagem. O
 o alvo do Rust (`rustup target add aarch64-unknown-linux-musl`), e compila a
 parte em C/assembly do `ring` com `clang --target=aarch64-linux-musl`
 (precisa de `clang` e `llvm-ar`). Perfil de release: `opt-level = "s"`,
-LTO, um codegen unit, `panic = "abort"`, `strip`.
+LTO, um codegen unit, `panic = "unwind"` (para pegar pânicos por tarefa),
+`strip`.
 
 Crates, poucas e conhecidas:
 

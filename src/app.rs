@@ -5,11 +5,12 @@
 //! Screens: `catalog` (chips per system, sort, paging), `search`, and
 //! `game:<item id>` (detail with Download / Play / Remove / QR).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::catalog::{self, Item};
+use crate::catalog::{self, Item, Source};
 use crate::feed::FeedItem;
 use crate::game::{GameDetail, Price};
 use crate::itch::{Downloaded, Error, Itch};
@@ -19,10 +20,15 @@ use crate::protocol::{self, Incoming, RpcError};
 use crate::settings::{self, Content, Hidden, Settings, Sort};
 use crate::state::{Installed, Ready, State};
 use crate::systems;
-use crate::tasks::{cover_stem, Done, Task};
+use crate::tasks::{cover_stem, Done, Live, Task};
 
 /// The spec's page size for `screen.show` and each `append`.
 const CHUNK: usize = 50;
+/// Covers are fetched for the visible items and this many before them...
+const COVERS_BEFORE: usize = 8;
+/// ...and this many after (one screen of look-ahead).
+const COVERS_AFTER: usize = 16;
+
 /// Description passed to `rom.install` for the gamelist.
 const MAX_META_DESC: usize = 1500;
 
@@ -33,12 +39,25 @@ struct List {
     page: u32,
     more: bool,
     loading: bool,
+    /// The sources that may have another page.
+    sources: Vec<Source>,
 }
 
 struct Detail {
     game: GameDetail,
     cover: Option<String>,
-    shots: Vec<String>,
+    /// Screenshots fetched so far, by their index on the page.
+    shots: BTreeMap<usize, String>,
+    /// Screenshots asked for so far (indexes below this).
+    asked: usize,
+}
+
+impl Detail {
+    /// The gallery: the screenshots fetched, up to the first missing one,
+    /// so the launcher's picture index is the page's.
+    fn gallery(&self) -> Vec<String> {
+        (0..).map_while(|n| self.shots.get(&n).cloned()).collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -74,6 +93,9 @@ pub struct App {
     lists: HashMap<&'static str, List>,
     query: String,
     ports: Option<Vec<Port>>,
+    /// The PortMaster catalog is on its way (asked once, however often
+    /// the chip is passed).
+    ports_loading: bool,
     details: HashMap<String, Detail>,
     failed: HashMap<String, Error>,
     jobs: HashMap<String, Job>,
@@ -86,6 +108,10 @@ pub struct App {
     /// Why the last download or install of a game failed, shown on its
     /// detail screen until the next try.
     last_error: HashMap<String, Value>,
+    /// Current list generations, read by running tasks.
+    live: Arc<Live>,
+    /// Numbers the cover windows (see `Task::Covers`).
+    window: u64,
 }
 
 impl App {
@@ -107,6 +133,7 @@ impl App {
             lists: HashMap::new(),
             query: String::new(),
             ports: None,
+            ports_loading: false,
             details: HashMap::new(),
             failed: HashMap::new(),
             jobs: HashMap::new(),
@@ -116,7 +143,14 @@ impl App {
             offline_shown: false,
             qr: false,
             last_error: HashMap::new(),
+            live: Arc::default(),
+            window: 0,
         }
+    }
+
+    /// Shared with the tasks: a list task of an older generation stops.
+    pub fn live(&self) -> Arc<Live> {
+        self.live.clone()
     }
 
     fn adult_allowed(&self) -> bool {
@@ -204,6 +238,18 @@ impl App {
                 self.more(screen);
                 Some(json!({}))
             }
+            "screen.visible" => {
+                let n = |k: &str| params.get(k).and_then(Value::as_u64).map(|v| v as usize);
+                let screen = s("screen");
+                if let (Some(from), Some(to)) = (n("from"), n("to")) {
+                    match screen.strip_prefix("game:") {
+                        Some(id) => self.want_shots(id, to + 1),
+                        None if screen == "catalog" || screen == "search" => self.covers(&screen, from, to.max(from)),
+                        None => {}
+                    }
+                }
+                Some(json!({}))
+            }
             "screen.search" => {
                 self.search(&s("text"));
                 Some(json!({}))
@@ -235,6 +281,21 @@ impl App {
     }
 
     fn start(&mut self) {
+        // Adult content off forgets an earlier "I am 18", as turning the
+        // switch off does while the app is open.
+        if !self.settings.adult && self.state.adult_confirmed {
+            self.state.adult_confirmed = false;
+            self.state.save();
+        }
+        log!(
+            "start: adult {} (confirmed {}), violence {}, paid {}, sort {}, chips {:?}",
+            self.settings.adult,
+            self.state.adult_confirmed,
+            self.settings.violence,
+            self.settings.paid,
+            self.sort.key(),
+            self.settings.chips()
+        );
         self.ask("rom.list", json!({}), Pending::RomList);
         self.ask("port.list", json!({}), Pending::PortList);
         self.summary();
@@ -473,13 +534,18 @@ impl App {
     // ---- task results ---------------------------------------------------
 
     pub fn handle_done(&mut self, done: Done) {
+        if matches!(done, Done::Ports(_)) {
+            self.ports_loading = false;
+        }
         match done {
             Done::ListPart { screen, generation, items } => self.list_part(&screen, generation, items),
-            Done::ListEnd { screen, generation, more, error } => {
+            Done::ListEnd { screen, generation, full, error } => {
                 let key = if screen == "search" { "search" } else { "catalog" };
                 let Some(list) = self.lists.get_mut(key).filter(|l| l.generation == generation) else { return };
                 list.loading = false;
-                list.more = more;
+                list.more = !full.is_empty();
+                let more = list.more;
+                list.sources = full;
                 let count = list.items.len();
                 self.send("screen.patch", json!({"screen": key, "more": more, "footer": footer(count)}));
                 if let Some(e) = error {
@@ -503,12 +569,14 @@ impl App {
                     self.error_toast(&e, "@error.list");
                 }
             },
-            Done::Detail { id, result, cover, shots } => match result {
+            Done::Detail { id, result, cover } => match result {
                 Ok(game) => {
                     self.failed.remove(&id);
-                    self.details.insert(id.clone(), Detail { game: *game, cover, shots });
+                    self.details.insert(id.clone(), Detail { game: *game, cover, shots: BTreeMap::new(), asked: 0 });
                     if self.open.as_deref() == Some(&id) {
                         self.show_detail(&id);
+                        // The first picture, and the next one ahead of L/R.
+                        self.want_shots(&id, 1);
                     }
                     if let Some(path) = self.details[&id].cover.clone() {
                         self.patch_item(&id, json!({"image": path}));
@@ -521,6 +589,21 @@ impl App {
                     }
                 }
             },
+            Done::Shot { id, index, path } => {
+                let Some(d) = self.details.get_mut(&id) else { return };
+                let before = d.gallery().len();
+                match path {
+                    Some(path) => {
+                        d.shots.insert(index, path);
+                    }
+                    // Could not be had: let a later look ask again.
+                    None => d.asked = d.asked.min(index),
+                }
+                let gallery = d.gallery();
+                if gallery.len() != before && self.open.as_deref() == Some(&id) {
+                    self.send("screen.patch", json!({"screen": format!("game:{id}"), "gallery": gallery}));
+                }
+            }
             Done::Cover { screen, id, path } => {
                 self.send("screen.patch", json!({"screen": screen, "target": format!("item:{id}"), "image": path}));
             }
@@ -573,6 +656,7 @@ impl App {
         self.generation += 1;
         let generation = self.generation;
         self.lists.insert("catalog", List { generation, page: 1, loading: true, ..List::default() });
+        self.live.set("catalog", generation);
         self.show_list("catalog");
         self.send("screen.busy", json!({"text": "@busy.list"}));
         self.load("catalog", 1);
@@ -583,13 +667,21 @@ impl App {
         if self.chip == "ports" {
             match self.ports {
                 Some(_) => self.fill_ports(generation),
-                None => self.tasks.push(Task::Ports),
+                None if self.ports_loading => {}
+                None => {
+                    self.ports_loading = true;
+                    self.tasks.push(Task::Ports);
+                }
             }
             return;
         }
-        let sources = catalog::sources(&self.chip, &self.settings, self.adult_allowed());
+        let sources = if page == 1 {
+            catalog::sources(&self.chip, &self.settings, self.adult_allowed())
+        } else {
+            self.lists[screen].sources.clone()
+        };
         if sources.is_empty() {
-            self.handle_done(Done::ListEnd { screen: screen.into(), generation, more: false, error: None });
+            self.handle_done(Done::ListEnd { screen: screen.into(), generation, full: Vec::new(), error: None });
             return;
         }
         self.tasks.push(Task::List {
@@ -608,7 +700,7 @@ impl App {
             items.sort_by(|a, b| b.feed.published.cmp(&a.feed.published));
         }
         self.list_part("catalog", generation, items);
-        self.handle_done(Done::ListEnd { screen: "catalog".into(), generation, more: false, error: None });
+        self.handle_done(Done::ListEnd { screen: "catalog".into(), generation, full: Vec::new(), error: None });
     }
 
     fn more(&mut self, screen: &'static str) {
@@ -631,6 +723,7 @@ impl App {
         self.generation += 1;
         let generation = self.generation;
         self.lists.insert("search", List { generation, page: 1, loading: true, ..List::default() });
+        self.live.set("search", generation);
         self.show_list("search");
         self.send("screen.busy", json!({"text": "@busy.search"}));
         let ports: Vec<Item> = if self.chip == "ports" || self.chip == "all" {
@@ -652,7 +745,7 @@ impl App {
             catalog::sources(&self.chip, &self.settings, self.adult_allowed())
         };
         if sources.is_empty() {
-            self.handle_done(Done::ListEnd { screen: "search".into(), generation, more: false, error: None });
+            self.handle_done(Done::ListEnd { screen: "search".into(), generation, full: Vec::new(), error: None });
         } else {
             self.tasks.push(Task::Search { generation, sources, free_only: !self.settings.paid, query: text.into() });
         }
@@ -669,18 +762,51 @@ impl App {
         if added.is_empty() {
             return;
         }
-        let jobs: Vec<(String, String)> = added
-            .iter()
-            .filter(|i| self.itch.cache().image(&cover_stem(&i.feed.id)).is_none())
-            .filter_map(|i| Some((i.feed.id.clone(), i.feed.image.clone()?)))
-            .collect();
         let json: Vec<Value> = added.iter().map(|i| self.item_json(i)).collect();
         for chunk in json.chunks(CHUNK) {
             self.send("screen.patch", json!({"screen": key, "append": chunk}));
         }
-        if !jobs.is_empty() {
-            self.tasks.push(Task::Covers { screen: key.into(), jobs });
+    }
+
+    /// Covers for the items around what the launcher shows: the visible
+    /// ones first, then outwards. A new window stops the previous one's
+    /// fetches.
+    fn covers(&mut self, screen: &str, from: usize, to: usize) {
+        let key = if screen == "search" { "search" } else { "catalog" };
+        let Some(list) = self.lists.get(key) else { return };
+        if list.items.is_empty() {
+            return;
         }
+        let last = list.items.len() - 1;
+        let (lo, hi) = (from.saturating_sub(COVERS_BEFORE).min(last), to.saturating_add(COVERS_AFTER).min(last));
+        let distance = |i: usize| if i < from { from - i } else { i.saturating_sub(to) };
+        let mut wanted: Vec<(usize, &Item)> = (lo..=hi)
+            .map(|i| (i, &list.items[i]))
+            .filter(|(_, item)| item.feed.image.is_some())
+            .filter(|(_, item)| self.itch.cache().image(&cover_stem(&item.feed.id)).is_none())
+            .collect();
+        wanted.sort_by_key(|(i, _)| (distance(*i), *i));
+        let jobs: Vec<(String, String)> =
+            wanted.into_iter().filter_map(|(_, item)| Some((item.feed.id.clone(), item.feed.image.clone()?))).collect();
+        let generation = list.generation;
+        self.window += 1;
+        self.live.set_window(key, self.window);
+        if !jobs.is_empty() {
+            self.tasks.push(Task::Covers { screen: key.into(), generation, window: self.window, jobs });
+        }
+    }
+
+    /// Screenshots of a game up to index `upto`, each asked for once.
+    fn want_shots(&mut self, id: &str, upto: usize) {
+        let Some(d) = self.details.get_mut(id) else { return };
+        let urls = &d.game.screenshots;
+        let end = (upto + 1).min(urls.len());
+        if d.asked >= end {
+            return;
+        }
+        let jobs: Vec<(usize, String)> = (d.asked..end).map(|n| (n, urls[n].clone())).collect();
+        d.asked = end;
+        self.tasks.push(Task::Shots { id: id.to_string(), jobs });
     }
 
     fn show_list(&mut self, key: &'static str) {
@@ -823,7 +949,7 @@ impl App {
         let mut screen = json!({
             "id": format!("game:{id}"), "title": item.feed.title, "layout": "detail",
             "image": detail.and_then(|d| d.cover.clone()).or_else(|| self.itch.cache().image(&cover_stem(id))),
-            "gallery": detail.map(|d| d.shots.clone()).unwrap_or_default(),
+            "gallery": detail.map(Detail::gallery).unwrap_or_default(),
             "subtitle": chip_label(&item.system),
             "text": port.as_ref().map(|p| p.description.clone()).unwrap_or_else(|| item.feed.summary.clone()),
             "facts": [], "buttons": [],

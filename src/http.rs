@@ -93,9 +93,15 @@ pub trait Transport: Send + Sync {
 pub struct Net {
     agent: ureq::Agent,
     cookie: Mutex<Option<String>>,
-    last: Mutex<Option<Instant>>,
-    gap: Duration,
+    /// Last request to itch.io pages and to its image server.
+    last_page: Mutex<Option<Instant>>,
+    last_image: Mutex<Option<Instant>>,
 }
+
+/// Between two requests to itch.io itself (feeds, pages, downloads).
+const PAGE_GAP: Duration = Duration::from_secs(2);
+/// Between two images from `img.itch.zone`, its static image server.
+const IMAGE_GAP: Duration = Duration::from_millis(250);
 
 const RETRY_WAITS: [u64; 2] = [5, 15];
 
@@ -109,7 +115,7 @@ impl Net {
             .timeout_recv_body(Some(Duration::from_secs(60)))
             .max_redirects(5)
             .build();
-        Net { agent: config.into(), cookie: Mutex::new(None), last: Mutex::new(None), gap: Duration::from_secs(2) }
+        Net { agent: config.into(), cookie: Mutex::new(None), last_page: Mutex::new(None), last_image: Mutex::new(None) }
     }
 
     fn is_itch(url: &str) -> bool {
@@ -119,19 +125,23 @@ impl Net {
             .unwrap_or(false)
     }
 
-    fn wait_turn(&self) {
-        let mut last = self.last.lock().unwrap();
+    fn is_image(url: &str) -> bool {
+        url.starts_with("https://img.itch.zone/")
+    }
+
+    fn wait_turn(slot: &Mutex<Option<Instant>>, gap: Duration) {
+        let mut last = slot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(at) = *last {
             let since = at.elapsed();
-            if since < self.gap {
-                std::thread::sleep(self.gap - since);
+            if since < gap {
+                std::thread::sleep(gap - since);
             }
         }
         *last = Some(Instant::now());
     }
 
     fn once(&self, req: &Request, itch: bool) -> Result<Response, NetError> {
-        let cookie = if itch { self.cookie.lock().unwrap().clone() } else { None };
+        let cookie = if itch { self.cookie.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { None };
         let range = match (req.probe, req.range_from) {
             (true, _) => Some("bytes=0-0".to_string()),
             (false, Some(from)) if from > 0 => Some(format!("bytes={from}-")),
@@ -170,7 +180,7 @@ impl Net {
                 .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
                 .find_map(|(_, v)| v.split(';').next().filter(|c| c.starts_with("itchio_token=")))
             {
-                *self.cookie.lock().unwrap() = Some(token.to_string());
+                *self.cookie.lock().unwrap_or_else(|e| e.into_inner()) = Some(token.to_string());
             }
         }
         let body = Box::new(resp.into_body().into_reader());
@@ -189,7 +199,9 @@ impl Transport for Net {
         let itch = Self::is_itch(&req.url);
         for wait in RETRY_WAITS.iter().map(Some).chain([None]) {
             if itch {
-                self.wait_turn();
+                Self::wait_turn(&self.last_page, PAGE_GAP);
+            } else if Self::is_image(&req.url) {
+                Self::wait_turn(&self.last_image, IMAGE_GAP);
             }
             let resp = self.once(req, itch)?;
             if resp.status != 429 {

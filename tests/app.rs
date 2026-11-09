@@ -25,7 +25,7 @@ fn started(name: &str, settings: Value) -> Harness {
 
 #[test]
 fn initialize_shows_the_catalog() {
-    let h = started("init", json!({}));
+    let mut h = started("init", json!({}));
     assert_eq!(h.out[0], json!({"jsonrpc":"2.0","id":"init","result":{"ready":true}}));
     assert!(!h.sent("rom.list").is_empty() && !h.sent("port.list").is_empty());
     let show = h.sent("screen.show")[0];
@@ -43,7 +43,10 @@ fn initialize_shows_the_catalog() {
     assert!(opossum["subtitle"].as_str().unwrap().starts_with("GB · "));
     let glory = items.iter().find(|i| i["id"] == "2think/glory-hunters").unwrap();
     assert_eq!(glory["badge"], "$5.00");
-    // Covers arrive as patches, as files under HOME/cache.
+    // Covers arrive as patches once the launcher says what is visible.
+    assert!(h.net.urls().iter().all(|u| !u.starts_with("https://img.itch.zone/")), "no cover before screen.visible");
+    let at = items.iter().position(|i| i["id"] == OPOSSUM).unwrap();
+    h.send(call("screen.visible", json!({"screen":"catalog","from":at,"to":at + 5})));
     let cover = h.sent("screen.patch").into_iter().find(|p| p["params"]["target"] == format!("item:{OPOSSUM}")).unwrap();
     let path = cover["params"]["image"].as_str().unwrap();
     assert!(path.starts_with("cache/covers/") && path.ends_with(".png"));
@@ -136,7 +139,9 @@ fn download_install_play_remove() {
     assert_eq!(detail["params"]["subtitle"], "GB · BenJelter · 2020");
     assert!(detail["params"]["text"].as_str().unwrap().len() > 20);
     assert!(detail["params"]["image"].as_str().unwrap().starts_with("cache/covers/"));
-    assert!(!detail["params"]["gallery"].as_array().unwrap().is_empty());
+    // The first screenshot and the next one come as gallery patches.
+    let gallery = h.sent("screen.patch").into_iter().rfind(|p| p["params"]["gallery"].is_array()).unwrap().clone();
+    assert_eq!(gallery["params"]["gallery"].as_array().unwrap().len(), 2);
     let facts = detail["params"]["facts"].as_array().unwrap();
     assert!(facts.contains(&json!({"title":"@fact.price","value":"@price.pwyw","tone":"good"})));
     assert!(facts.contains(&json!({"title":"@fact.size","value":"512 kB"})));
@@ -478,7 +483,7 @@ fn offline_serves_the_cache() {
     assert!(h.app.finished);
 
     // Make every cached list stale, then lose the network.
-    for e in std::fs::read_dir(home.join("cache/lists")).unwrap().flatten() {
+    for e in std::fs::read_dir(home.join(format!("cache/v{}/lists", archr_itchio::cache::FORMAT))).unwrap().flatten() {
         let f = std::fs::File::options().write(true).open(e.path()).unwrap();
         f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600)).unwrap();
     }

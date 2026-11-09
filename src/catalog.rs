@@ -5,17 +5,16 @@
 //! plain feeds leave out games the author marked as adult; `nsfw/` lists
 //! only those. The site has no alphabetical order and its feeds ignore
 //! `?q=`, so A-Z and search work over the pages we have loaded.
+//!
+//! Lists load one page at a time: the first page of each source, merged;
+//! the next page only when the user nears the end (`screen.more`), and only
+//! from the sources whose last page was full.
 
 use serde::{Deserialize, Serialize};
 
 use crate::feed::FeedItem;
 use crate::settings::{Settings, Sort};
 use crate::systems::SYSTEMS;
-
-/// Pages loaded at once for A-Z (the site cannot sort by name).
-pub const AZ_PAGES: u32 = 3;
-/// Pages searched per feed.
-pub const SEARCH_PAGES: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
@@ -85,8 +84,32 @@ pub fn merge(list: &mut Vec<Item>, incoming: Vec<Item>) -> Vec<Item> {
     added
 }
 
-pub fn sort_az(items: &mut [Item]) {
-    items.sort_by_key(|i| i.feed.title.to_lowercase());
+/// One page of several sources as one list part: Popular takes the
+/// sources in turn (each keeps its own ranking), New goes by date, A-Z by
+/// name.
+pub fn interleave(pages: Vec<Vec<Item>>, sort: Sort) -> Vec<Item> {
+    let mut out = Vec::with_capacity(pages.iter().map(Vec::len).sum());
+    match sort {
+        Sort::Popular => {
+            let mut iters: Vec<_> = pages.into_iter().map(Vec::into_iter).collect();
+            loop {
+                let before = out.len();
+                out.extend(iters.iter_mut().filter_map(Iterator::next));
+                if out.len() == before {
+                    break;
+                }
+            }
+        }
+        Sort::New => {
+            out.extend(pages.into_iter().flatten());
+            out.sort_by_key(|i| std::cmp::Reverse(date_key(&i.feed.published)));
+        }
+        Sort::Az => {
+            out.extend(pages.into_iter().flatten());
+            out.sort_by_key(|i| i.feed.title.to_lowercase());
+        }
+    }
+    out
 }
 
 /// "Thu, 12 Sep 2024 16:09:18 GMT" → 20240912160918, for ordering.
@@ -132,6 +155,38 @@ mod tests {
         assert!(nes.iter().any(|x| x.nsfw));
         assert!(sources("pico-8", &s, false).is_empty());
         assert!(sources("ports", &s, false).is_empty());
+    }
+
+    fn item(system: &str, title: &str, date: &str) -> Item {
+        Item {
+            system: system.into(),
+            feed: FeedItem {
+                id: format!("{system}/{title}"),
+                url: String::new(),
+                title: title.into(),
+                summary: String::new(),
+                image: None,
+                price_cents: 0,
+                currency: String::new(),
+                published: date.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn interleaving() {
+        let pages = || {
+            vec![
+                vec![item("gb", "b", "Thu, 12 Sep 2024 16:09:18 GMT"), item("gb", "d", "Fri, 11 Dec 2020 02:30:01 GMT")],
+                vec![],
+                vec![item("nes", "a", "Mon, 01 Jan 2018 00:00:00 GMT"), item("nes", "c", "Sun, 01 Jan 2023 00:00:00 GMT"), item("nes", "e", "")],
+            ]
+        };
+        let titles = |v: Vec<Item>| v.into_iter().map(|i| i.feed.title).collect::<Vec<_>>();
+        assert_eq!(titles(interleave(pages(), Sort::Popular)), ["b", "a", "d", "c", "e"]);
+        assert_eq!(titles(interleave(pages(), Sort::New)), ["b", "c", "d", "a", "e"]);
+        assert_eq!(titles(interleave(pages(), Sort::Az)), ["a", "b", "c", "d", "e"]);
+        assert!(interleave(vec![vec![], vec![]], Sort::Popular).is_empty());
     }
 
     #[test]

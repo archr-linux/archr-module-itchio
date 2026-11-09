@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use archr_itchio::app::App;
 use archr_itchio::http::{Method, NetError, Request, Response, Transport};
 use archr_itchio::itch::Itch;
+use archr_itchio::tasks::{Live, Task};
 use serde_json::Value;
 
 pub fn fixture_bytes(name: &str) -> Vec<u8> {
@@ -133,6 +134,10 @@ pub struct Harness {
     pub home: PathBuf,
     /// Everything the app wrote, in order.
     pub out: Vec<Value>,
+    /// When set, tasks wait in `held` instead of running, so a test can
+    /// run them late, out of order, or not at all.
+    pub hold: bool,
+    pub held: Vec<Task>,
 }
 
 impl Harness {
@@ -144,7 +149,7 @@ impl Harness {
     pub fn at(home: PathBuf, net: Arc<Fake>, settings: Value) -> Harness {
         let itch = Itch::new(net.clone(), &home);
         let app = App::new(itch.clone(), &settings);
-        Harness { app, itch, net, home, out: Vec::new() }
+        Harness { app, itch, net, home, out: Vec::new(), hold: false, held: Vec::new() }
     }
 
     /// Sends one line and runs every task it starts, until all is quiet.
@@ -155,20 +160,54 @@ impl Harness {
 
     pub fn pump(&mut self) {
         let cancel = AtomicBool::new(false);
+        let live = self.app.live();
         loop {
             self.out.append(&mut self.app.out);
             let tasks: Vec<_> = self.app.tasks.drain(..).collect();
+            if self.hold {
+                self.held.extend(tasks);
+                return;
+            }
             if tasks.is_empty() {
                 break;
             }
             for task in tasks {
                 let mut done = Vec::new();
-                task.run(&self.itch, &cancel, &mut |d| done.push(d));
+                task.run(&self.itch, &cancel, &live, &mut |d| done.push(d));
                 for d in done {
                     self.app.handle_done(d);
                 }
             }
         }
+    }
+
+    /// Runs one task as the pool would, against the app's current
+    /// generations, and hands its results to the app.
+    pub fn run_task(&mut self, task: Task) {
+        let live = self.app.live();
+        self.run_with(task, &live);
+    }
+
+    /// Runs one task as if it had passed its checks before the user moved
+    /// on: its results reach the app late, for a list nobody shows.
+    pub fn run_late(&mut self, task: Task) {
+        let live = Live::default();
+        if let Task::List { screen, generation, .. } | Task::Covers { screen, generation, .. } = &task {
+            live.set(screen, *generation);
+        }
+        if let Task::Covers { screen, window, .. } = &task {
+            live.set_window(screen, *window);
+        }
+        self.run_with(task, &live);
+    }
+
+    fn run_with(&mut self, task: Task, live: &Live) {
+        let mut done = Vec::new();
+        task.run(&self.itch, &AtomicBool::new(false), live, &mut |d| done.push(d));
+        for d in done {
+            self.app.handle_done(d);
+        }
+        self.pump();
     }
 
     pub fn initialize(&mut self, settings: Value) {
