@@ -1,0 +1,326 @@
+//! The app over the protocol: JSON lines in, JSON lines out, the network
+//! faked with saved pages.
+
+mod common;
+
+use common::{Fake, Harness};
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+
+const OPOSSUM: &str = "benjelter/opossum-country";
+
+fn call(method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0","method":method,"params":params})
+}
+
+fn request(id: u64, method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+}
+
+fn started(name: &str, settings: Value) -> Harness {
+    let mut h = Harness::new(name, Fake::site(), settings.clone());
+    h.initialize(settings);
+    h
+}
+
+#[test]
+fn initialize_shows_the_catalog() {
+    let h = started("init", json!({}));
+    assert_eq!(h.out[0], json!({"jsonrpc":"2.0","id":"init","result":{"ready":true}}));
+    assert!(!h.sent("rom.list").is_empty() && !h.sent("port.list").is_empty());
+    let show = h.sent("screen.show")[0];
+    assert_eq!(show["params"]["id"], "catalog");
+    assert_eq!(show["params"]["layout"], "collection");
+    let chips: Vec<&str> = show["params"]["chips"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(chips, ["all", "gb", "gbc", "gba", "nes", "megadrive", "pico-8", "ports"]);
+    assert_eq!(show["params"]["buttons"]["x"]["action"], "sort");
+    // GB (36) and PICO-8 (36) come from fixtures; the other feeds are empty.
+    let items = h.items("catalog");
+    assert_eq!(items.len(), 72);
+    let opossum = items.iter().find(|i| i["id"] == OPOSSUM).unwrap();
+    assert_eq!(opossum["title"], "Opossum Country");
+    assert_eq!(opossum["badge"], "@badge.free");
+    assert!(opossum["subtitle"].as_str().unwrap().starts_with("GB · "));
+    let glory = items.iter().find(|i| i["id"] == "2think/glory-hunters").unwrap();
+    assert_eq!(glory["badge"], "$5.00");
+    // Covers arrive as patches, as files under HOME/cache.
+    let cover = h.sent("screen.patch").into_iter().find(|p| p["params"]["target"] == format!("item:{OPOSSUM}")).unwrap();
+    let path = cover["params"]["image"].as_str().unwrap();
+    assert!(path.starts_with("cache/covers/") && path.ends_with(".png"));
+    assert!(h.home.join(path).exists());
+    // Adult content is off by default: no nsfw feed was asked for.
+    assert!(h.net.urls().iter().all(|u| !u.contains("nsfw")));
+    assert_eq!(h.last("ui.update")["params"]["target"], "app:summary");
+}
+
+#[test]
+fn every_line_fits_the_protocol_limit() {
+    let h = started("limit", json!({"sort": "az"}));
+    for m in &h.out {
+        assert!(m.to_string().len() < 64 * 1024);
+        if let Some(a) = m["params"]["append"].as_array() {
+            assert!(a.len() <= 50);
+        }
+    }
+}
+
+#[test]
+fn adult_content_needs_the_age_confirmation() {
+    let mut h = started("adult", json!({"adult": true}));
+    let confirm = h.last("screen.confirm");
+    assert_eq!(confirm["params"]["id"], "adult");
+    assert_eq!(confirm["params"]["text"], "@confirm.adult");
+    assert!(h.net.urls().iter().all(|u| !u.contains("nsfw")), "nothing adult before the answer");
+
+    h.send(call("screen.answer", json!({"id":"adult","yes":true})));
+    assert!(h.net.urls().iter().any(|u| u.contains("/nsfw/")));
+
+    // Turning it off forgets the answer; turning it on asks again.
+    h.send(call("event", json!({"name":"settings.changed","data":{"key":"adult","value":false}})));
+    h.clear();
+    h.send(call("event", json!({"name":"settings.changed","data":{"key":"adult","value":true}})));
+    assert_eq!(h.last("screen.confirm")["params"]["id"], "adult");
+    h.send(call("screen.answer", json!({"id":"adult","yes":false})));
+    let set = h.last("settings.set");
+    assert_eq!(set["params"], json!({"key":"adult","value":false}));
+}
+
+#[test]
+fn paid_games_off_asks_for_free_feeds() {
+    let h = started("paid", json!({"paid": false}));
+    assert!(h.net.urls().iter().any(|u| u == "https://itch.io/games/free/tag-gameboy-rom.xml"));
+}
+
+#[test]
+fn sort_cycles_and_reloads() {
+    let mut h = started("sort", json!({}));
+    h.send(request(5, "action.invoke", json!({"action":"sort","context":{"screen":"catalog"}})));
+    assert!(h.out.iter().any(|m| m["id"] == 5 && m["result"] == json!({})));
+    assert_eq!(h.last("screen.show")["params"]["buttons"]["x"]["label"], "@sort.new");
+    assert!(h.net.urls().iter().any(|u| u == "https://itch.io/games/newest/tag-gameboy-rom.xml"));
+}
+
+#[test]
+fn chips_and_hidden_systems() {
+    let mut h = started("chips", json!({"show_pico8": false}));
+    let chips = h.sent("screen.show")[0]["params"]["chips"].as_array().unwrap().len();
+    assert_eq!(chips, 7);
+    assert_eq!(h.items("catalog").len(), 36);
+    h.clear();
+    h.send(call("screen.chip", json!({"screen":"catalog","chip":"pico-8"})));
+    assert!(h.sent("screen.show").is_empty(), "a hidden chip is ignored");
+    h.send(call("screen.chip", json!({"screen":"catalog","chip":"gbc"})));
+    assert!(h.net.urls().iter().any(|u| u.ends_with("tag-gameboy-color.xml")));
+    assert!(h.net.urls().iter().any(|u| u.ends_with("tag-gbc.xml")));
+}
+
+#[test]
+fn download_install_play_remove() {
+    let mut h = started("download", json!({}));
+    h.send(call("screen.select", json!({"screen":"catalog","item":OPOSSUM})));
+    let detail = h.last("screen.show");
+    assert_eq!(detail["params"]["id"], format!("game:{OPOSSUM}"));
+    assert_eq!(detail["params"]["layout"], "detail");
+    assert_eq!(detail["params"]["subtitle"], "GB · BenJelter · 2020");
+    assert!(detail["params"]["text"].as_str().unwrap().len() > 20);
+    assert!(detail["params"]["image"].as_str().unwrap().starts_with("cache/covers/"));
+    assert!(!detail["params"]["gallery"].as_array().unwrap().is_empty());
+    let facts = detail["params"]["facts"].as_array().unwrap();
+    assert!(facts.contains(&json!({"title":"@fact.price","value":"@price.pwyw","tone":"good"})));
+    assert!(facts.contains(&json!({"title":"@fact.size","value":"512 kB"})));
+    let buttons: Vec<&str> = detail["params"]["buttons"].as_array().unwrap().iter().map(|b| b["action"].as_str().unwrap()).collect();
+    assert_eq!(buttons, ["download", "show-qr"]);
+
+    h.clear();
+    h.send(request(9, "action.invoke", json!({"action":"download","context":{"screen":format!("game:{OPOSSUM}")}})));
+    assert_eq!(h.out[0], json!({"jsonrpc":"2.0","id":9,"result":{}}), "the reply comes first");
+    let progress: Vec<&Value> = h.sent("screen.patch").into_iter().filter(|p| p["params"]["target"] == "button:get").collect();
+    assert!(progress.iter().any(|p| p["params"]["progress"] == 100));
+    let install = h.last("rom.install");
+    assert_eq!(install["params"]["system"], "gbc", ".gbc decides the system");
+    assert_eq!(install["params"]["file"], "downloads/Opossum Country.gbc");
+    assert_eq!(install["params"]["name"], "Opossum Country");
+    assert_eq!(install["params"]["meta"]["developer"], "BenJelter");
+    assert_eq!(install["params"]["meta"]["source"], "https://benjelter.itch.io/opossum-country");
+    assert_eq!(std::fs::read(h.home.join("downloads/Opossum Country.gbc")).unwrap(), b"GBC ROM BYTES");
+    // The file request carried the download page's token and the key id.
+    let log = h.net.log.lock().unwrap().clone();
+    let file_req = log.iter().find(|r| r.url.ends_with("/file/3100619")).unwrap();
+    assert!(file_req.form.contains(&("download_key_id".into(), "850892".into())));
+    assert!(file_req.form.iter().any(|(k, v)| k == "csrf_token" && !v.is_empty()));
+
+    let id = h.request_id("rom.install");
+    h.clear();
+    h.answer(id, json!({"game_key":"gbc/Opossum Country.gbc"}));
+    assert!(!h.home.join("downloads/Opossum Country.gbc").exists(), "the launcher has its own copy");
+    assert_eq!(h.last("screen.toast")["params"]["tone"], "good");
+    let buttons = h.last("screen.show")["params"]["buttons"].clone();
+    assert_eq!(buttons[0]["action"], "play");
+    assert_eq!(buttons[1]["action"], "remove");
+    let badge = h.sent("screen.patch").into_iter().find(|p| p["params"]["target"] == format!("item:{OPOSSUM}")).unwrap();
+    assert_eq!(badge["params"]["badge"], "@badge.installed");
+    let state = std::fs::read_to_string(h.home.join("state.json")).unwrap();
+    assert!(state.contains("gbc/Opossum Country.gbc"));
+
+    h.send(request(10, "action.invoke", json!({"action":"play","context":{"screen":format!("game:{OPOSSUM}")}})));
+    assert_eq!(h.last("game.launch")["params"], json!({"system":"gbc","game_key":"gbc/Opossum Country.gbc"}));
+
+    h.send(request(11, "action.invoke", json!({"action":"remove","context":{"screen":format!("game:{OPOSSUM}")}})));
+    let confirm = h.last("screen.confirm");
+    assert_eq!(confirm["params"]["id"], format!("remove:{OPOSSUM}"));
+    h.send(call("screen.answer", json!({"id":format!("remove:{OPOSSUM}"),"yes":true})));
+    assert_eq!(h.last("rom.remove")["params"], json!({"game_key":"gbc/Opossum Country.gbc"}));
+    let id = h.request_id("rom.remove");
+    h.answer(id, json!({}));
+    assert_eq!(h.last("screen.show")["params"]["buttons"][0]["action"], "download");
+}
+
+#[test]
+fn install_refused_by_the_launcher() {
+    let mut h = started("refused", json!({}));
+    h.send(call("screen.select", json!({"item":OPOSSUM})));
+    h.send(request(2, "action.invoke", json!({"action":"download","context":{"item":OPOSSUM}})));
+    let id = h.request_id("rom.install");
+    h.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,"message":"quota"}}));
+    let toast = h.last("screen.toast");
+    assert_eq!(toast["params"]["tone"], "bad");
+    assert_eq!(toast["params"]["text"]["args"]["detail"], "quota");
+    assert_eq!(h.last("screen.show")["params"]["buttons"][0]["action"], "download");
+}
+
+#[test]
+fn paid_game_has_no_download() {
+    let mut h = started("paidgame", json!({}));
+    h.send(call("screen.select", json!({"item":"2think/glory-hunters"})));
+    let detail = h.last("screen.show");
+    let actions: Vec<&str> = detail["params"]["buttons"].as_array().unwrap().iter().map(|b| b["action"].as_str().unwrap()).collect();
+    assert_eq!(actions, ["show-qr"]);
+    assert!(detail["params"]["facts"].as_array().unwrap().contains(&json!({"title":"@fact.price","value":"$5.00 USD"})));
+    h.send(request(3, "action.invoke", json!({"action":"download","context":{"item":"2think/glory-hunters"}})));
+    assert_eq!(h.last("screen.toast")["params"]["text"], "@error.not_free");
+    assert!(h.sent("rom.install").is_empty());
+}
+
+#[test]
+fn violence_filter_hides_known_horror() {
+    let mut h = started("violence", json!({}));
+    h.send(call("screen.select", json!({"item":OPOSSUM})));
+    h.send(call("event", json!({"name":"settings.changed","data":{"key":"violence","value":false}})));
+    let items = h.items("catalog");
+    assert!(!items.is_empty());
+    assert!(items.iter().all(|i| i["id"] != OPOSSUM), "horror tag known from its page");
+}
+
+#[test]
+fn a_page_that_reveals_filtered_content_hides_the_game() {
+    // Violence off from the start: the list cannot know Opossum Country is
+    // horror until its page is read, so it is listed and opens hidden.
+    let mut h = started("reveal", json!({"violence": false}));
+    assert!(h.items("catalog").iter().any(|i| i["id"] == OPOSSUM));
+    h.send(call("screen.select", json!({"item":OPOSSUM})));
+    let detail = h.last("screen.show");
+    assert_eq!(detail["params"]["text"], "@hidden.violence");
+    assert_eq!(detail["params"]["image"], Value::Null);
+    assert_eq!(detail["params"]["gallery"], json!([]));
+    let actions: Vec<&str> = detail["params"]["buttons"].as_array().unwrap().iter().map(|b| b["action"].as_str().unwrap()).collect();
+    assert_eq!(actions, ["show-qr"]);
+    h.send(request(2, "action.invoke", json!({"action":"download","context":{"item":OPOSSUM}})));
+    assert!(h.sent("rom.install").is_empty());
+}
+
+#[test]
+fn search_over_loaded_pages() {
+    let mut h = started("search", json!({}));
+    h.send(call("screen.search", json!({"screen":"catalog","text":"opossum"})));
+    let show = h.last("screen.show");
+    assert_eq!(show["params"]["id"], "search");
+    assert_eq!(show["params"]["title"], json!({"key":"@title.search","args":{"text":"opossum"}}));
+    let items = h.items("search");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], OPOSSUM);
+    // Selecting a search result opens its detail.
+    h.send(call("screen.select", json!({"screen":"search","item":OPOSSUM})));
+    assert_eq!(h.last("screen.show")["params"]["id"], format!("game:{OPOSSUM}"));
+}
+
+#[test]
+fn portmaster_chip_and_install() {
+    let mut h = started("ports", json!({}));
+    h.send(call("screen.chip", json!({"screen":"catalog","chip":"ports"})));
+    let items = h.items("catalog");
+    let ids: Vec<&str> = items.iter().map(|i| i["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["port:100liljumps.zip", "port:6feetunder.zip", "port:akeyspath.zip"]);
+    assert_eq!(items[0]["subtitle"], "PortMaster · tabreturn");
+
+    h.send(call("screen.select", json!({"item":"port:100liljumps.zip"})));
+    let detail = h.last("screen.show");
+    assert!(detail["params"]["facts"].as_array().unwrap().contains(&json!({"title":"@fact.porter","value":"tabreturn"})));
+    assert!(detail["params"]["text"].as_str().unwrap().starts_with("Nara the frog"));
+    h.send(request(4, "action.invoke", json!({"action":"download","context":{"item":"port:100liljumps.zip"}})));
+    assert_eq!(h.last("port.install")["params"], json!({"name":"100liljumps.zip"}));
+    assert!(h.sent("rom.install").is_empty(), "the module never downloads ports");
+
+    h.send(call("port.progress", json!({"name":"100liljumps.zip","progress":40})));
+    let p = h.last("screen.patch");
+    assert_eq!(p["params"]["target"], "button:get");
+    assert_eq!(p["params"]["progress"], 40);
+
+    let id = h.request_id("port.install");
+    h.answer(id, json!({"game_key":"ports/100 Lil Jumps.sh"}));
+    assert_eq!(h.last("screen.show")["params"]["buttons"][0]["action"], "play");
+    h.send(request(6, "action.invoke", json!({"action":"remove","context":{"item":"port:100liljumps.zip"}})));
+    h.send(call("screen.answer", json!({"id":"remove:port:100liljumps.zip","yes":true})));
+    assert_eq!(h.last("port.remove")["params"], json!({"name":"100liljumps.zip"}));
+}
+
+#[test]
+fn installed_games_follow_the_launchers_list() {
+    let mut h = started("list", json!({}));
+    h.send(call("screen.select", json!({"item":OPOSSUM})));
+    h.send(request(2, "action.invoke", json!({"action":"download","context":{"item":OPOSSUM}})));
+    let id = h.request_id("rom.install");
+    h.answer(id, json!({"game_key":"gbc/Opossum Country.gbc"}));
+
+    // Next opening: the launcher no longer has the game.
+    let home = h.home.clone();
+    let mut h = Harness::at(home, Fake::site(), json!({}));
+    h.initialize(json!({}));
+    let id = h.request_id("rom.list");
+    h.answer(id, json!({"games": []}));
+    assert_eq!(h.last("ui.update")["params"]["value"]["args"]["n"], 0);
+}
+
+#[test]
+fn offline_serves_the_cache() {
+    let mut h = started("offline", json!({}));
+    let online_items = h.items("catalog").len();
+    let home = h.home.clone();
+    h.send(request(99, "shutdown", json!({})));
+    assert!(h.app.finished);
+
+    // Make every cached list stale, then lose the network.
+    for e in std::fs::read_dir(home.join("cache/lists")).unwrap().flatten() {
+        let f = std::fs::File::options().write(true).open(e.path()).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600)).unwrap();
+    }
+    let net = Fake::site();
+    net.offline.store(true, Ordering::Relaxed);
+    let mut h = Harness::at(home, net, json!({}));
+    h.initialize(json!({}));
+    assert_eq!(h.last("screen.offline")["params"]["text"], "@offline");
+    assert_eq!(h.items("catalog").len(), online_items);
+    assert!(h.sent("screen.toast").is_empty(), "the badge is enough");
+}
+
+#[test]
+fn unknown_methods_and_shutdown() {
+    let mut h = started("misc", json!({}));
+    h.clear();
+    h.send(request(42, "something.new", json!({})));
+    assert_eq!(h.out[0]["error"]["code"], -32601);
+    h.send(call("whatever", json!({})));
+    assert_eq!(h.out.len(), 1, "notifications get no answer");
+    h.send(request(43, "shutdown", json!({})));
+    assert_eq!(h.out.last().unwrap(), &json!({"jsonrpc":"2.0","id":43,"result":{}}));
+    assert!(h.app.finished);
+}
