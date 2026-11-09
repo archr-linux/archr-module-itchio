@@ -6,5 +6,6 @@ pub mod download;
 pub mod feed;
 pub mod game;
 pub mod html;
+pub mod ports;
 pub mod systems;
 pub mod zip;
