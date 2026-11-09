@@ -5,7 +5,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -79,11 +79,25 @@ pub struct Itch {
     net: Arc<dyn Transport>,
     cache: Cache,
     home: PathBuf,
+    /// Outcome of the last request to the network: 0 none yet, 1 answered,
+    /// 2 unreachable. Shared by every clone, read by the app for its
+    /// "offline" badge.
+    reach: Arc<AtomicU8>,
 }
 
 impl Itch {
     pub fn new(net: Arc<dyn Transport>, home: &Path) -> Self {
-        Itch { net, cache: Cache::new(home), home: home.to_path_buf() }
+        Itch { net, cache: Cache::new(home), home: home.to_path_buf(), reach: Arc::new(AtomicU8::new(0)) }
+    }
+
+    /// `Some(false)` after a request failed for lack of network, `Some(true)`
+    /// after one got an answer, `None` before any.
+    pub fn online(&self) -> Option<bool> {
+        match self.reach.load(Ordering::Relaxed) {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        }
     }
 
     pub fn cache(&self) -> &Cache {
@@ -91,7 +105,10 @@ impl Itch {
     }
 
     fn text(&self, req: Request, limit: u64) -> Result<String, Error> {
-        let resp = self.net.send(&req)?;
+        let sent = self.net.send(&req);
+        let reached = !matches!(sent, Err(NetError::Offline(_)));
+        self.reach.store(if reached { 1 } else { 2 }, Ordering::Relaxed);
+        let resp = sent?;
         if resp.status != 200 {
             return Err(Error::Other(format!("HTTP {} for {}", resp.status, req.url)));
         }
@@ -280,7 +297,7 @@ impl Itch {
                 .header("content-range")
                 .and_then(|r| r.rsplit('/').next()?.parse().ok())
                 .or_else(|| resp.header("content-length").and_then(|l| l.parse::<u64>().ok()).map(|l| l + start));
-            if total.map_or(false, |t| t > MAX_FILE) {
+            if total.is_some_and(|t| t > MAX_FILE) {
                 return Err(Error::TooLarge);
             }
             if let Some(e) = &etag {
@@ -313,7 +330,7 @@ impl Itch {
                 }
             }
             file.sync_all()?;
-            if total.map_or(false, |t| t != done) {
+            if total.is_some_and(|t| t != done) {
                 return Err(Error::Offline);
             }
             return Ok(etag);
