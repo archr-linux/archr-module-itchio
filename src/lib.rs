@@ -11,6 +11,7 @@ pub mod html;
 pub mod http;
 pub mod itch;
 pub mod log;
+pub mod pool;
 pub mod ports;
 pub mod settings;
 pub mod systems;

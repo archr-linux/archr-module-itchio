@@ -12,6 +12,17 @@ pub const DETAIL_AGE: Duration = Duration::from_secs(24 * 3600);
 pub const PORTS_AGE: Duration = Duration::from_secs(24 * 3600);
 pub const IMAGE_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 
+/// Version of what we write from parsed pages (lists, game pages, the
+/// PortMaster catalog). Raise it whenever a parser changes what it keeps,
+/// so pages cached by an older version are read again instead of showing
+/// the old result. 2: descriptions with table rows as lines.
+pub const FORMAT: u32 = 2;
+
+/// Where parsed data of the current format lives, under `HOME/cache`.
+pub fn data(rel: &str) -> String {
+    format!("v{FORMAT}/{rel}")
+}
+
 /// Images and texts older than this are deleted at start.
 const PRUNE_AGE: Duration = Duration::from_secs(45 * 24 * 3600);
 
@@ -73,8 +84,25 @@ impl Cache {
         }
     }
 
+    /// Deletes parsed data of other formats (and of the first version,
+    /// which had no format folder) and anything too old.
     pub fn prune(&self) {
-        prune_dir(&self.dir());
+        let dir = self.dir();
+        let current = format!("v{FORMAT}");
+        for old in ["lists", "games", "ports.json"] {
+            let path = dir.join(old);
+            let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let versioned = name.strip_prefix('v').is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()));
+                if versioned && name != current {
+                    let _ = fs::remove_dir_all(e.path());
+                }
+            }
+        }
+        prune_dir(&dir);
     }
 }
 
@@ -149,6 +177,23 @@ pub mod tests {
         assert!(!c.read("lists/x.json", Duration::ZERO).unwrap().fresh || cfg!(windows));
         c.clear().unwrap();
         assert!(c.read("lists/x.json", LIST_AGE).is_none());
+    }
+
+    #[test]
+    fn prune_drops_other_formats_and_keeps_images() {
+        let home = temp_home("prune");
+        let c = Cache::new(&home);
+        c.write("games/a.b.json", b"{}").unwrap();
+        c.write("ports.json", b"[]").unwrap();
+        c.write("v1/games/a.b.json", b"{}").unwrap();
+        c.write(&data("games/a.b.json"), b"{}").unwrap();
+        c.put_image("covers/a.b", b"\x89PNG\r\n\x1a\nrest").unwrap();
+        c.prune();
+        assert!(!home.join("cache/games").exists());
+        assert!(!home.join("cache/ports.json").exists());
+        assert!(!home.join("cache/v1").exists());
+        assert!(c.read(&data("games/a.b.json"), LIST_AGE).is_some());
+        assert!(c.image("covers/a.b").is_some());
     }
 
     #[test]

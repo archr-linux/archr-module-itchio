@@ -58,10 +58,12 @@ pub fn tags<'a>(html: &'a str, name: &'a str) -> impl Iterator<Item = Tag<'a>> +
         let pos = html[from..].find('<')? + from;
         from = pos + 1;
         let after = &html[pos + 1..];
-        if after.len() < name.len() || !after[..name.len()].eq_ignore_ascii_case(name) {
+        // Compare bytes: `after` may start with a multibyte character ("<♥").
+        let bytes = after.as_bytes();
+        if bytes.len() < name.len() || !bytes[..name.len()].eq_ignore_ascii_case(name.as_bytes()) {
             continue;
         }
-        let next = after[name.len()..].chars().next().unwrap_or('>');
+        let next = bytes.get(name.len()).map_or('>', |&b| b as char);
         if !(next.is_ascii_whitespace() || next == '>' || next == '/') {
             continue;
         }
@@ -253,6 +255,14 @@ mod tests {
     #[test]
     fn tag_name_prefix_is_not_a_match() {
         assert_eq!(tags("<abbr><a href=x>", "a").count(), 1);
+    }
+
+    #[test]
+    fn multibyte_after_lt_is_not_a_crash() {
+        let html = "I <♥ this <é <a href=x>link</a> <ア>";
+        assert_eq!(tags(html, "a").count(), 1);
+        assert!(to_text(html).contains("link"));
+        assert_eq!(tag_with_class("<ü class=x><b class=x>", "b", "x").map(|t| t.raw), Some("<b class=x>"));
     }
 
     #[test]

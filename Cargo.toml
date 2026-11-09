@@ -22,5 +22,6 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 opt-level = "s"
 lto = true
 codegen-units = 1
-panic = "abort"
+# unwind, so a panic in one task is caught and logged instead of killing the app
+panic = "unwind"
 strip = true

@@ -175,7 +175,7 @@ impl Itch {
 
     pub fn feed_page(&self, src: &Source, sort: Sort, free_only: bool, page: u32) -> Result<Fetched<Vec<Item>>, Error> {
         let url = catalog::feed_url(src, sort, free_only, page);
-        let rel = format!("lists/{}.json", url_key(&url));
+        let rel = cache::data(&format!("lists/{}.json", url_key(&url)));
         self.cached(&rel, cache::LIST_AGE, || {
             let xml = self.text(Request::get(&url), MAX_PAGE)?;
             let items = feed::parse(&xml).map_err(Error::Parse)?;
@@ -187,12 +187,12 @@ impl Itch {
     /// Feed pages already in the cache, whatever their age (for search).
     pub fn cached_page(&self, src: &Source, sort: Sort, free_only: bool, page: u32) -> Option<Vec<Item>> {
         let url = catalog::feed_url(src, sort, free_only, page);
-        let hit = self.cache.read(&format!("lists/{}.json", url_key(&url)), Duration::MAX)?;
+        let hit = self.cache.read(&cache::data(&format!("lists/{}.json", url_key(&url))), Duration::MAX)?;
         serde_json::from_str(&hit.text).ok()
     }
 
     pub fn detail(&self, id: &str, url: &str) -> Result<Fetched<GameDetail>, Error> {
-        let rel = format!("games/{}.json", cache::key(id));
+        let rel = cache::data(&format!("games/{}.json", cache::key(id)));
         self.cached(&rel, cache::DETAIL_AGE, || {
             let page = self.text(Request::get(url), MAX_PAGE)?;
             crate::log!("game page {url}");
@@ -202,12 +202,12 @@ impl Itch {
 
     /// A game page already read, whatever its age (content flags for lists).
     pub fn cached_detail(&self, id: &str) -> Option<GameDetail> {
-        let hit = self.cache.read(&format!("games/{}.json", cache::key(id)), Duration::MAX)?;
+        let hit = self.cache.read(&cache::data(&format!("games/{}.json", cache::key(id))), Duration::MAX)?;
         serde_json::from_str(&hit.text).ok()
     }
 
     pub fn ports(&self) -> Result<Fetched<Vec<Port>>, Error> {
-        self.cached("ports.json", cache::PORTS_AGE, || {
+        self.cached(&cache::data("ports.json"), cache::PORTS_AGE, || {
             let json = self.text(Request::get(ports::CATALOG_URL), ports::MAX_CATALOG)?;
             let ports = ports::parse(&json).map_err(Error::Parse)?;
             crate::log!("PortMaster catalog: {} itch.io ports", ports.len());
