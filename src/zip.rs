@@ -117,7 +117,7 @@ pub mod tests {
         for (name, data) in files {
             let offset = out.len() as u32;
             let crc = crc32(data);
-            let mut header = |sig: u32, central_entry: bool| {
+            let header = |sig: u32, central_entry: bool| {
                 let mut h = Vec::new();
                 h.extend(sig.to_le_bytes());
                 if central_entry {

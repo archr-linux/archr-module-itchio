@@ -84,11 +84,10 @@ fn prune_dir(dir: &Path) {
         let path = entry.path();
         match entry.file_type() {
             Ok(t) if t.is_dir() => prune_dir(&path),
-            Ok(t) if t.is_file() => {
-                if age_of(&path).map_or(false, |a| a > PRUNE_AGE) {
+            Ok(t) if t.is_file()
+                && age_of(&path).is_some_and(|a| a > PRUNE_AGE) => {
                     let _ = fs::remove_file(&path);
                 }
-            }
             _ => {}
         }
     }

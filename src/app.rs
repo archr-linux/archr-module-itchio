@@ -1,0 +1,1034 @@
+//! The app: reads the launcher's messages and the tasks' results, keeps the
+//! state, and describes the screens (API 4, `screen.*`). It never blocks:
+//! anything that waits on the network is a [`Task`] the main loop runs.
+//!
+//! Screens: `catalog` (chips per system, sort, paging), `search`, and
+//! `game:<item id>` (detail with Download / Play / Remove / QR).
+
+use std::collections::HashMap;
+
+use serde_json::{json, Value};
+
+use crate::catalog::{self, Item};
+use crate::feed::FeedItem;
+use crate::game::{GameDetail, Price};
+use crate::itch::{Downloaded, Error, Itch};
+use crate::ports::Port;
+use crate::protocol::{self, Incoming};
+use crate::settings::{self, Content, Hidden, Settings, Sort};
+use crate::state::{Installed, State};
+use crate::systems;
+use crate::tasks::{cover_stem, Done, Task};
+
+/// The spec's page size for `screen.show` and each `append`.
+const CHUNK: usize = 50;
+/// Description passed to `rom.install` for the gamelist.
+const MAX_META_DESC: usize = 1500;
+
+#[derive(Debug, Default)]
+struct List {
+    generation: u64,
+    items: Vec<Item>,
+    page: u32,
+    more: bool,
+    loading: bool,
+}
+
+struct Detail {
+    game: GameDetail,
+    cover: Option<String>,
+    shots: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Job {
+    Downloading(u8),
+    Installing(u8),
+    Removing,
+}
+
+enum Pending {
+    RomList,
+    PortList,
+    Install { id: String, done: Downloaded },
+    PortInstall { id: String, name: String },
+    Remove { id: String },
+    Launch,
+    SettingsSet,
+}
+
+pub struct App {
+    /// Messages to write, in order.
+    pub out: Vec<Value>,
+    /// Tasks to start.
+    pub tasks: Vec<Task>,
+    /// Set by `shutdown`: write `out` and exit.
+    pub finished: bool,
+    itch: Itch,
+    state: State,
+    settings: Settings,
+    chip: String,
+    sort: Sort,
+    generation: u64,
+    lists: HashMap<&'static str, List>,
+    query: String,
+    ports: Option<Vec<Port>>,
+    details: HashMap<String, Detail>,
+    failed: HashMap<String, Error>,
+    jobs: HashMap<String, Job>,
+    pending: HashMap<u64, Pending>,
+    next_id: u64,
+    open: Option<String>,
+    offline_shown: bool,
+}
+
+impl App {
+    /// `settings` is the module's settings file, used until `initialize`
+    /// brings its own copy.
+    pub fn new(itch: Itch, settings: &Value) -> App {
+        let state = State::load(itch.cache().dir().parent().unwrap_or(std::path::Path::new(".")));
+        let settings = Settings::from_json(settings);
+        App {
+            out: Vec::new(),
+            tasks: Vec::new(),
+            finished: false,
+            itch,
+            state,
+            sort: settings.sort,
+            settings,
+            chip: "all".into(),
+            generation: 0,
+            lists: HashMap::new(),
+            query: String::new(),
+            ports: None,
+            details: HashMap::new(),
+            failed: HashMap::new(),
+            jobs: HashMap::new(),
+            pending: HashMap::new(),
+            next_id: 1,
+            open: None,
+            offline_shown: false,
+        }
+    }
+
+    fn adult_allowed(&self) -> bool {
+        self.settings.adult && self.state.adult_confirmed
+    }
+
+    // ---- output helpers -------------------------------------------------
+
+    fn send(&mut self, method: &str, params: Value) {
+        self.out.push(protocol::notify(method, params));
+    }
+
+    fn ask(&mut self, method: &str, params: Value, pending: Pending) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.pending.insert(id, pending);
+        self.out.push(protocol::request(id, method, params));
+    }
+
+    fn toast(&mut self, text: Value, tone: &str) {
+        self.send("screen.toast", json!({"text": text, "tone": tone}));
+    }
+
+    // ---- launcher messages ------------------------------------------------
+
+    pub fn handle_line(&mut self, line: &str) {
+        match protocol::parse(line) {
+            Some(Incoming::Call { id, method, params }) => self.call(id, &method, &params),
+            Some(Incoming::Answer { id, result }) => self.answer(id, result),
+            None => eprintln!("itchio: unreadable line from the launcher"),
+        }
+        self.sync_offline();
+    }
+
+    fn call(&mut self, id: Option<Value>, method: &str, params: &Value) {
+        let s = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let result = match method {
+            "initialize" => {
+                if let Some(v) = params.get("settings").filter(|v| v.is_object()) {
+                    self.settings = Settings::from_json(v);
+                    self.sort = self.settings.sort;
+                }
+                if let Some(id) = &id {
+                    self.out.push(protocol::reply(id, json!({"ready": true})));
+                }
+                self.start();
+                return;
+            }
+            "shutdown" => {
+                self.finished = true;
+                Some(json!({}))
+            }
+            "event" => {
+                let data = params.get("data").cloned().unwrap_or(Value::Null);
+                if params.get("name").and_then(Value::as_str) == Some("settings.changed") {
+                    let key = data.get("key").and_then(Value::as_str).unwrap_or("").to_string();
+                    self.setting_changed(&key, data.get("value").unwrap_or(&Value::Null));
+                }
+                Some(json!({}))
+            }
+            "action.invoke" => {
+                let context = params.get("context").cloned().unwrap_or(Value::Null);
+                // Reply first: the launcher waits at most a second.
+                if let Some(id) = &id {
+                    self.out.push(protocol::reply(id, json!({})));
+                }
+                self.action(&s("action"), &context);
+                return;
+            }
+            "screen.select" => {
+                self.open_detail(&s("item"));
+                Some(json!({}))
+            }
+            "screen.chip" => {
+                let chip = s("chip");
+                if chip != self.chip && (chip == "all" || self.settings.shows(&chip)) {
+                    self.chip = chip;
+                    self.reload();
+                }
+                Some(json!({}))
+            }
+            "screen.more" => {
+                let screen = if s("screen") == "search" { "search" } else { "catalog" };
+                self.more(screen);
+                Some(json!({}))
+            }
+            "screen.search" => {
+                self.search(&s("text"));
+                Some(json!({}))
+            }
+            "screen.answer" => {
+                let yes = params.get("yes").and_then(Value::as_bool).unwrap_or(false);
+                self.answered(&s("id"), yes);
+                Some(json!({}))
+            }
+            "port.progress" => {
+                let id = format!("port:{}", s("name"));
+                let pct = params.get("progress").and_then(Value::as_u64).unwrap_or(0).min(100) as u8;
+                if self.jobs.contains_key(&id) {
+                    self.jobs.insert(id.clone(), Job::Installing(pct));
+                    self.patch_button(&id);
+                }
+                None
+            }
+            _ => {
+                if let Some(id) = &id {
+                    self.out.push(protocol::error(id, protocol::METHOD_NOT_FOUND, method));
+                }
+                return;
+            }
+        };
+        if let (Some(id), Some(result)) = (id, result) {
+            self.out.push(protocol::reply(&id, result));
+        }
+    }
+
+    fn start(&mut self) {
+        self.ask("rom.list", json!({}), Pending::RomList);
+        self.ask("port.list", json!({}), Pending::PortList);
+        self.summary();
+        self.reload();
+        if self.settings.adult && !self.state.adult_confirmed {
+            self.ask_adult();
+        }
+    }
+
+    fn summary(&mut self) {
+        let n = self.state.installed.len();
+        self.send("ui.update", json!({"target": "app:summary", "value": protocol::text("@summary", json!({"n": n}))}));
+    }
+
+    fn ask_adult(&mut self) {
+        self.send(
+            "screen.confirm",
+            json!({"id": "adult", "text": "@confirm.adult", "yes": "@confirm.adult_yes", "no": "@cancel"}),
+        );
+    }
+
+    fn setting_changed(&mut self, key: &str, value: &Value) {
+        let changed = self.settings.apply(key, value);
+        if key == "adult" {
+            if self.settings.adult && !self.state.adult_confirmed {
+                self.ask_adult();
+                return;
+            }
+            if !self.settings.adult && self.state.adult_confirmed {
+                self.state.adult_confirmed = false;
+                self.state.save();
+            }
+        }
+        if key == "sort" {
+            self.sort = self.settings.sort;
+        }
+        if self.chip != "all" && !self.settings.shows(&self.chip) {
+            self.chip = "all".into();
+        }
+        if changed {
+            self.reload();
+        }
+    }
+
+    fn answered(&mut self, id: &str, yes: bool) {
+        if id == "adult" {
+            if yes {
+                self.state.adult_confirmed = true;
+                self.state.save();
+                self.reload();
+            } else {
+                self.settings.adult = false;
+                self.ask("settings.set", json!({"key": "adult", "value": false}), Pending::SettingsSet);
+            }
+        } else if let Some(item) = id.strip_prefix("remove:") {
+            if yes {
+                self.remove(item);
+            }
+        }
+    }
+
+    fn action(&mut self, action: &str, context: &Value) {
+        let item = context
+            .get("item")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| context.get("screen").and_then(Value::as_str).and_then(|s| s.strip_prefix("game:")).map(str::to_string))
+            .or_else(|| self.open.clone());
+        match (action, item) {
+            ("sort", _) => {
+                self.sort = self.sort.next();
+                self.reload();
+                let label = sort_label(self.sort);
+                self.toast(json!(label), "info");
+            }
+            ("clear-cache", _) => {
+                let ok = self.itch.cache().clear().is_ok();
+                self.details.clear();
+                self.toast(json!(if ok { "@toast.cache_cleared" } else { "@error.other" }), if ok { "good" } else { "bad" });
+            }
+            ("download", Some(id)) => self.download(&id),
+            ("play", Some(id)) => self.play(&id),
+            ("remove", Some(id)) => {
+                let name = self.find(&id).map(|i| i.feed.title.clone()).unwrap_or_default();
+                self.send(
+                    "screen.confirm",
+                    json!({"id": format!("remove:{id}"), "text": protocol::text("@confirm.remove", json!({"name": name})),
+                           "yes": "@remove", "no": "@cancel"}),
+                );
+            }
+            ("show-qr", Some(id)) => {
+                if let Some(item) = self.find(&id).cloned() {
+                    self.send("screen.qr", json!({"title": item.feed.title, "value": item.feed.url, "text": "@qr.text"}));
+                }
+            }
+            (other, _) => eprintln!("itchio: unknown action {other}"),
+        }
+    }
+
+    // ---- answers to our requests ----------------------------------------
+
+    fn answer(&mut self, id: u64, result: Result<Value, String>) {
+        let Some(pending) = self.pending.remove(&id) else { return };
+        match (pending, result) {
+            (Pending::RomList, Ok(v)) => {
+                let keys = list_of(&v, "games", "game_key");
+                if self.state.retain_present(&keys, None) {
+                    self.state.save();
+                    self.summary();
+                }
+            }
+            (Pending::PortList, Ok(v)) => {
+                let names = list_of(&v, "ports", "name");
+                let keys = self.rom_keys();
+                if self.state.retain_present(&keys, Some(&names)) {
+                    self.state.save();
+                    self.summary();
+                }
+            }
+            (Pending::RomList | Pending::PortList, Err(e)) => eprintln!("itchio: list of installed games: {e}"),
+            (Pending::Install { id, done }, result) => {
+                let _ = std::fs::remove_file(self.home().join(&done.file));
+                self.jobs.remove(&id);
+                match result.map(|v| v.get("game_key").and_then(Value::as_str).map(str::to_string)) {
+                    Ok(Some(game_key)) => {
+                        let installed = Installed {
+                            system: done.system.to_string(),
+                            game_key,
+                            upload_id: done.upload_id,
+                            etag: done.etag,
+                            port: None,
+                        };
+                        self.installed(&id, installed);
+                    }
+                    Ok(None) => self.toast(protocol::text("@error.install", json!({"detail": "no game_key"})), "bad"),
+                    Err(e) => self.toast(protocol::text("@error.install", json!({"detail": e})), "bad"),
+                }
+                self.refresh(&id);
+            }
+            (Pending::PortInstall { id, name }, result) => {
+                self.jobs.remove(&id);
+                match result {
+                    Ok(v) => {
+                        let game_key = v.get("game_key").and_then(Value::as_str).unwrap_or("").to_string();
+                        let installed =
+                            Installed { system: "ports".into(), game_key, upload_id: 0, etag: None, port: Some(name) };
+                        self.installed(&id, installed);
+                    }
+                    Err(e) => self.toast(protocol::text("@error.install", json!({"detail": e})), "bad"),
+                }
+                self.refresh(&id);
+            }
+            (Pending::Remove { id }, result) => {
+                self.jobs.remove(&id);
+                match result {
+                    Ok(_) => {
+                        self.state.installed.remove(&id);
+                        self.state.save();
+                        self.summary();
+                        self.toast(json!("@toast.removed"), "info");
+                    }
+                    Err(e) => self.toast(protocol::text("@error.remove", json!({"detail": e})), "bad"),
+                }
+                self.refresh(&id);
+            }
+            (Pending::Launch, Err(e)) => self.toast(protocol::text("@error.launch", json!({"detail": e})), "bad"),
+            (Pending::Launch | Pending::SettingsSet, _) => {}
+        }
+    }
+
+    fn installed(&mut self, id: &str, installed: Installed) {
+        self.state.installed.insert(id.to_string(), installed);
+        self.state.save();
+        self.summary();
+        let name = self.find(id).map(|i| i.feed.title.clone()).unwrap_or_default();
+        self.toast(protocol::text("@toast.installed", json!({"name": name})), "good");
+    }
+
+    fn rom_keys(&self) -> Vec<String> {
+        self.state.installed.values().filter(|g| g.port.is_none()).map(|g| g.game_key.clone()).collect()
+    }
+
+    fn home(&self) -> std::path::PathBuf {
+        self.itch.cache().dir().parent().map(|p| p.to_path_buf()).unwrap_or_default()
+    }
+
+    // ---- task results ---------------------------------------------------
+
+    pub fn handle_done(&mut self, done: Done) {
+        match done {
+            Done::ListPart { screen, generation, items } => self.list_part(&screen, generation, items),
+            Done::ListEnd { screen, generation, more, error } => {
+                let key = if screen == "search" { "search" } else { "catalog" };
+                let Some(list) = self.lists.get_mut(key).filter(|l| l.generation == generation) else { return };
+                list.loading = false;
+                list.more = more;
+                let count = list.items.len();
+                self.send("screen.patch", json!({"screen": key, "more": more, "footer": footer(count)}));
+                if let Some(e) = error {
+                    self.error_toast(&e, "@error.list");
+                }
+            }
+            Done::Ports(result) => match result {
+                Ok(ports) => {
+                    self.ports = Some(ports);
+                    if self.chip == "ports" {
+                        if let Some(list) = self.lists.get("catalog") {
+                            let generation = list.generation;
+                            self.fill_ports(generation);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Some(list) = self.lists.get_mut("catalog") {
+                        list.loading = false;
+                    }
+                    self.error_toast(&e, "@error.list");
+                }
+            },
+            Done::Detail { id, result, cover, shots } => match result {
+                Ok(game) => {
+                    self.failed.remove(&id);
+                    self.details.insert(id.clone(), Detail { game: *game, cover, shots });
+                    if self.open.as_deref() == Some(&id) {
+                        self.show_detail(&id);
+                    }
+                    if let Some(path) = self.details[&id].cover.clone() {
+                        self.patch_item(&id, json!({"image": path}));
+                    }
+                }
+                Err(e) => {
+                    self.failed.insert(id.clone(), e.clone());
+                    if self.open.as_deref() == Some(&id) {
+                        self.show_detail(&id);
+                    }
+                }
+            },
+            Done::Cover { screen, id, path } => {
+                self.send("screen.patch", json!({"screen": screen, "target": format!("item:{id}"), "image": path}));
+            }
+            Done::Progress { id, percent } => {
+                if let Some(Job::Downloading(p)) = self.jobs.get_mut(&id) {
+                    if *p != percent {
+                        *p = percent;
+                        self.patch_button(&id);
+                    }
+                }
+            }
+            Done::Downloaded { id, result } => self.downloaded(&id, result),
+        }
+        self.sync_offline();
+    }
+
+    fn sync_offline(&mut self) {
+        match self.itch.online() {
+            Some(false) if !self.offline_shown => {
+                self.offline_shown = true;
+                self.send("screen.offline", json!({"text": "@offline"}));
+            }
+            Some(true) if self.offline_shown => {
+                self.offline_shown = false;
+                self.send("screen.offline", json!({"text": null}));
+            }
+            _ => {}
+        }
+    }
+
+    fn error_toast(&mut self, e: &Error, fallback: &str) {
+        let key = match e {
+            Error::Offline => return, // the header badge says it
+            Error::RateLimited => "@error.busy",
+            Error::NotFree(_) => "@error.not_free",
+            Error::NoFile => "@error.no_file",
+            Error::TooLarge => "@error.too_large",
+            Error::Cancelled => return,
+            Error::Parse(_) | Error::Other(_) => fallback,
+        };
+        if let Error::Parse(d) | Error::Other(d) = e {
+            eprintln!("itchio: {d}");
+        }
+        self.toast(json!(key), "bad");
+    }
+
+    // ---- lists ------------------------------------------------------------
+
+    fn reload(&mut self) {
+        self.generation += 1;
+        let generation = self.generation;
+        self.lists.insert("catalog", List { generation, page: 1, loading: true, ..List::default() });
+        self.show_list("catalog");
+        self.send("screen.busy", json!({"text": "@busy.list"}));
+        self.load("catalog", 1);
+    }
+
+    fn load(&mut self, screen: &'static str, page: u32) {
+        let generation = self.lists[screen].generation;
+        if self.chip == "ports" {
+            match self.ports {
+                Some(_) => self.fill_ports(generation),
+                None => self.tasks.push(Task::Ports),
+            }
+            return;
+        }
+        let sources = catalog::sources(&self.chip, &self.settings, self.adult_allowed());
+        if sources.is_empty() {
+            self.handle_done(Done::ListEnd { screen: screen.into(), generation, more: false, error: None });
+            return;
+        }
+        self.tasks.push(Task::List {
+            screen: screen.into(),
+            generation,
+            sources,
+            sort: self.sort,
+            free_only: !self.settings.paid,
+            page,
+        });
+    }
+
+    fn fill_ports(&mut self, generation: u64) {
+        let mut items: Vec<Item> = self.ports.iter().flatten().map(port_item).collect();
+        if self.sort == Sort::New {
+            items.sort_by(|a, b| b.feed.published.cmp(&a.feed.published));
+        }
+        self.list_part("catalog", generation, items);
+        self.handle_done(Done::ListEnd { screen: "catalog".into(), generation, more: false, error: None });
+    }
+
+    fn more(&mut self, screen: &'static str) {
+        let Some(list) = self.lists.get_mut(screen) else { return };
+        if list.loading || !list.more {
+            return;
+        }
+        list.loading = true;
+        list.page += 1;
+        let page = list.page;
+        self.load(screen, page);
+    }
+
+    fn search(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.query = text.to_string();
+        self.generation += 1;
+        let generation = self.generation;
+        self.lists.insert("search", List { generation, page: 1, loading: true, ..List::default() });
+        self.show_list("search");
+        self.send("screen.busy", json!({"text": "@busy.search"}));
+        let ports: Vec<Item> = if self.chip == "ports" || self.chip == "all" {
+            self.ports
+                .iter()
+                .flatten()
+                .filter(|p| catalog::matches(text, &p.title, &p.description))
+                .map(port_item)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !ports.is_empty() {
+            self.list_part("search", generation, ports);
+        }
+        let sources = if self.chip == "ports" {
+            Vec::new()
+        } else {
+            catalog::sources(&self.chip, &self.settings, self.adult_allowed())
+        };
+        if sources.is_empty() {
+            self.handle_done(Done::ListEnd { screen: "search".into(), generation, more: false, error: None });
+        } else {
+            self.tasks.push(Task::Search { generation, sources, free_only: !self.settings.paid, query: text.into() });
+        }
+    }
+
+    fn list_part(&mut self, screen: &str, generation: u64, items: Vec<Item>) {
+        let key = if screen == "search" { "search" } else { "catalog" };
+        if self.lists.get(key).map(|l| l.generation) != Some(generation) {
+            return;
+        }
+        let visible: Vec<Item> = items.into_iter().filter(|i| self.hidden_reason(i).is_none()).collect();
+        let list = self.lists.get_mut(key).unwrap();
+        let added = catalog::merge(&mut list.items, visible);
+        if added.is_empty() {
+            return;
+        }
+        let jobs: Vec<(String, String)> = added
+            .iter()
+            .filter(|i| self.itch.cache().image(&cover_stem(&i.feed.id)).is_none())
+            .filter_map(|i| Some((i.feed.id.clone(), i.feed.image.clone()?)))
+            .collect();
+        let json: Vec<Value> = added.iter().map(|i| self.item_json(i)).collect();
+        for chunk in json.chunks(CHUNK) {
+            self.send("screen.patch", json!({"screen": key, "append": chunk}));
+        }
+        if !jobs.is_empty() {
+            self.tasks.push(Task::Covers { screen: key.into(), jobs });
+        }
+    }
+
+    fn show_list(&mut self, key: &'static str) {
+        let list = &self.lists[key];
+        let items: Vec<Value> = list.items.iter().take(CHUNK).map(|i| self.item_json(i)).collect();
+        let rest: Vec<Value> = list.items.iter().skip(CHUNK).map(|i| self.item_json(i)).collect();
+        let mut screen = json!({
+            "id": key, "layout": "collection", "items": items, "more": list.more, "footer": footer(list.items.len()),
+        });
+        if key == "catalog" {
+            screen["title"] = json!("@title.catalog");
+            let mut chips = vec![json!({"id": "all", "label": "@chip.all", "selected": self.chip == "all"})];
+            for c in self.settings.chips() {
+                chips.push(json!({"id": c, "label": chip_label(c), "selected": self.chip == c}));
+            }
+            screen["chips"] = json!(chips);
+            screen["buttons"] = json!({"x": {"label": sort_label(self.sort), "action": "sort"}});
+        } else {
+            screen["title"] = protocol::text("@title.search", json!({"text": self.query}));
+        }
+        self.send("screen.show", screen);
+        for chunk in rest.chunks(CHUNK) {
+            self.send("screen.patch", json!({"screen": key, "append": chunk}));
+        }
+    }
+
+    fn find(&self, id: &str) -> Option<&Item> {
+        self.lists.values().flat_map(|l| l.items.iter()).find(|i| i.feed.id == id)
+    }
+
+    fn port(&self, id: &str) -> Option<&Port> {
+        let name = id.strip_prefix("port:")?;
+        self.ports.iter().flatten().find(|p| p.name == name)
+    }
+
+    fn content(&self, item: &Item) -> Content {
+        let detail = self.details.get(&item.feed.id).map(|d| d.game.clone()).or_else(|| self.itch.cached_detail(&item.feed.id));
+        let port_paid = self.port(&item.feed.id).map(|p| p.availability == "paid");
+        Content {
+            adult: detail.as_ref().map(GameDetail::is_adult),
+            violent: detail.as_ref().map(GameDetail::violent),
+            paid: port_paid.or(Some(item.feed.price_cents > 0 || detail.is_some_and(|d| !d.price.downloadable()))),
+        }
+    }
+
+    fn hidden_reason(&self, item: &Item) -> Option<Hidden> {
+        // Feeds without `nsfw/` already leave adult games out; a game only
+        // reaches us marked adult through a page we read.
+        settings::hidden(&self.settings, self.adult_allowed(), self.content(item))
+    }
+
+    fn item_json(&self, item: &Item) -> Value {
+        let (badge, tone) = self.badge(item);
+        let label = chip_label(&item.system);
+        let subtitle = if item.feed.summary.is_empty() { label.to_string() } else { format!("{label} · {}", item.feed.summary) };
+        json!({
+            "id": item.feed.id, "title": item.feed.title, "subtitle": subtitle, "badge": badge, "tone": tone,
+            "image": self.itch.cache().image(&cover_stem(&item.feed.id)),
+        })
+    }
+
+    fn badge(&self, item: &Item) -> (Value, &'static str) {
+        let id = &item.feed.id;
+        match self.jobs.get(id) {
+            Some(Job::Downloading(_) | Job::Installing(_)) => return (json!("@badge.downloading"), "info"),
+            Some(Job::Removing) | None => {}
+        }
+        if self.state.installed.contains_key(id) {
+            return (json!("@badge.installed"), "good");
+        }
+        if let Some(port) = self.port(id) {
+            return match port.availability.as_str() {
+                "demo" => (json!("@badge.demo"), "muted"),
+                "paid" => (json!("@badge.paid"), "muted"),
+                _ => (json!("@badge.free"), "good"),
+            };
+        }
+        match self.details.get(id).map(|d| &d.game.price) {
+            Some(Price::Paid(text)) if !text.is_empty() => (json!(text), "muted"),
+            Some(Price::Paid(_)) => (json!("@badge.paid"), "muted"),
+            Some(Price::PayWhatYouWant) => (json!("@badge.pwyw"), "good"),
+            _ if item.feed.price_cents > 0 => (json!(price_text(&item.feed)), "muted"),
+            _ => (json!("@badge.free"), "good"),
+        }
+    }
+
+    fn patch_item(&mut self, id: &str, fields: Value) {
+        for key in ["catalog", "search"] {
+            if self.lists.get(key).is_some_and(|l| l.items.iter().any(|i| i.feed.id == id)) {
+                let mut params = json!({"screen": key, "target": format!("item:{id}")});
+                for (k, v) in fields.as_object().into_iter().flatten() {
+                    params[k] = v.clone();
+                }
+                self.send("screen.patch", params);
+            }
+        }
+    }
+
+    /// After a job ends: the open detail's buttons and the list badge.
+    fn refresh(&mut self, id: &str) {
+        if self.open.as_deref() == Some(id) {
+            self.show_detail(id);
+        }
+        if let Some(item) = self.find(id).cloned() {
+            let (badge, tone) = self.badge(&item);
+            self.patch_item(id, json!({"badge": badge, "tone": tone}));
+        }
+    }
+
+    // ---- detail -------------------------------------------------------------
+
+    fn open_detail(&mut self, id: &str) {
+        let Some(item) = self.find(id).cloned() else { return };
+        self.open = Some(id.to_string());
+        if self.details.contains_key(id) {
+            self.show_detail(id);
+            return;
+        }
+        self.failed.remove(id);
+        self.show_detail(id);
+        self.send("screen.busy", json!({"text": "@busy.game"}));
+        self.tasks.push(Task::Detail { id: id.to_string(), url: item.feed.url.clone(), cover: item.feed.image.clone() });
+    }
+
+    fn show_detail(&mut self, id: &str) {
+        let Some(item) = self.find(id).cloned() else { return };
+        let detail = self.details.get(id);
+        let port = self.port(id).cloned();
+        let mut screen = json!({
+            "id": format!("game:{id}"), "title": item.feed.title, "layout": "detail",
+            "image": detail.and_then(|d| d.cover.clone()).or_else(|| self.itch.cache().image(&cover_stem(id))),
+            "gallery": detail.map(|d| d.shots.clone()).unwrap_or_default(),
+            "subtitle": chip_label(&item.system),
+            "text": port.as_ref().map(|p| p.description.clone()).unwrap_or_else(|| item.feed.summary.clone()),
+            "facts": [], "buttons": [],
+        });
+        if let Some(e) = self.failed.get(id) {
+            screen["text"] = json!(if *e == Error::Offline { "@error.offline_game" } else { "@error.read" });
+            screen["buttons"] = json!([qr_button()]);
+            self.send("screen.show", screen);
+            return;
+        }
+        let Some(d) = detail else {
+            self.send("screen.show", screen);
+            return;
+        };
+        let game = &d.game;
+        if let Some(reason) = self.hidden_reason(&item) {
+            let text = match reason {
+                Hidden::Adult => "@hidden.adult",
+                Hidden::Violence => "@hidden.violence",
+                Hidden::Paid => "@hidden.paid",
+            };
+            screen["image"] = Value::Null;
+            screen["gallery"] = json!([]);
+            screen["text"] = json!(text);
+            screen["buttons"] = json!([qr_button()]);
+            self.send("screen.show", screen);
+            return;
+        }
+        let mut subtitle = vec![chip_label(&item.system).to_string()];
+        if !game.author.is_empty() {
+            subtitle.push(game.author.clone());
+        }
+        if let Some(y) = game.year {
+            subtitle.push(y.to_string());
+        }
+        let mut facts = Vec::new();
+        if let Some(p) = &port {
+            facts.push(fact("@fact.porter", json!(p.porters.join(", ")), None));
+            if !p.genres.is_empty() {
+                facts.push(fact("@fact.genre", json!(p.genres.join(", ")), None));
+            }
+            facts.push(fact("@fact.size", json!(human_size(p.size)), None));
+            facts.push(fact("@fact.install", json!("@fact.by_portmaster"), Some("info")));
+        } else {
+            facts.push(match &game.price {
+                Price::Free => fact("@fact.price", json!("@price.free"), Some("good")),
+                Price::PayWhatYouWant => fact("@fact.price", json!("@price.pwyw"), Some("good")),
+                Price::Paid(t) if !t.is_empty() => fact("@fact.price", json!(t), None),
+                Price::Paid(_) => fact("@fact.price", json!("@badge.paid"), None),
+            });
+            if let Some((_, size)) = game.files.iter().find(|(n, _)| systems::system_for_file(n, &item.system).is_some()) {
+                facts.push(fact("@fact.size", json!(size), None));
+            }
+            if let Some(g) = &game.genre {
+                facts.push(fact("@fact.genre", json!(g), None));
+            }
+            if !game.price.downloadable() {
+                facts.push(fact("@fact.buy", json!("@fact.buy_phone"), Some("info")));
+            }
+        }
+        screen["subtitle"] = json!(subtitle.join(" · "));
+        screen["text"] = json!(if port.is_some() || game.description.is_empty() {
+            screen["text"].as_str().unwrap_or("").to_string()
+        } else {
+            game.description.clone()
+        });
+        screen["facts"] = json!(facts);
+        screen["buttons"] = json!(self.buttons(id, game, port.is_some()));
+        self.send("screen.show", screen);
+    }
+
+    fn buttons(&self, id: &str, game: &GameDetail, is_port: bool) -> Vec<Value> {
+        let mut buttons = Vec::new();
+        match (self.jobs.get(id), self.state.installed.get(id)) {
+            (Some(Job::Downloading(p)), _) => {
+                buttons.push(json!({"id": "get", "label": "@downloading", "icon": "download", "action": "none", "progress": p}))
+            }
+            (Some(Job::Installing(p)), _) => {
+                buttons.push(json!({"id": "get", "label": "@installing", "icon": "download", "action": "none", "progress": p}))
+            }
+            (Some(Job::Removing), _) => buttons.push(json!({"id": "get", "label": "@removing", "icon": "trash-2", "action": "none"})),
+            (None, Some(g)) => {
+                if !g.game_key.is_empty() {
+                    buttons.push(json!({"id": "get", "label": "@play", "icon": "play", "action": "play"}));
+                }
+                buttons.push(json!({"id": "remove", "label": "@remove", "icon": "trash-2", "action": "remove"}));
+            }
+            (None, None) if is_port || game.price.downloadable() => {
+                buttons.push(json!({"id": "get", "label": "@download", "icon": "download", "action": "download"}))
+            }
+            (None, None) => {}
+        }
+        buttons.push(qr_button());
+        buttons
+    }
+
+    fn patch_button(&mut self, id: &str) {
+        if self.open.as_deref() != Some(id) {
+            return;
+        }
+        let (label, progress) = match self.jobs.get(id) {
+            Some(Job::Downloading(p)) => ("@downloading", *p),
+            Some(Job::Installing(p)) => ("@installing", *p),
+            _ => return,
+        };
+        self.send("screen.patch", json!({"screen": format!("game:{id}"), "target": "button:get", "progress": progress, "label": label}));
+    }
+
+    // ---- download, install, play, remove ------------------------------------
+
+    fn download(&mut self, id: &str) {
+        if self.jobs.contains_key(id) || self.state.installed.contains_key(id) {
+            return;
+        }
+        let Some(item) = self.find(id).cloned() else { return };
+        if self.hidden_reason(&item).is_some() {
+            return;
+        }
+        if let Some(port) = self.port(id).cloned() {
+            self.jobs.insert(id.to_string(), Job::Installing(0));
+            self.ask("port.install", json!({"name": port.name}), Pending::PortInstall { id: id.to_string(), name: port.name });
+            self.refresh(id);
+            return;
+        }
+        let Some(d) = self.details.get(id) else { return };
+        if !d.game.price.downloadable() {
+            self.toast(json!("@error.not_free"), "bad");
+            return;
+        }
+        let enabled: Vec<&'static str> =
+            self.settings.chips().into_iter().filter(|c| systems::by_id(c).is_some()).collect();
+        self.tasks.push(Task::Download {
+            id: id.to_string(),
+            url: item.feed.url.clone(),
+            csrf: d.game.csrf.clone(),
+            listed: item.system.clone(),
+            enabled,
+        });
+        self.jobs.insert(id.to_string(), Job::Downloading(0));
+        self.refresh(id);
+    }
+
+    fn downloaded(&mut self, id: &str, result: Result<Downloaded, Error>) {
+        let done = match result {
+            Ok(done) => done,
+            Err(e) => {
+                self.jobs.remove(id);
+                self.error_toast(&e, "@error.download");
+                self.refresh(id);
+                return;
+            }
+        };
+        let item = self.find(id).cloned();
+        let detail = self.details.get(id);
+        let title = item.as_ref().map(|i| i.feed.title.clone()).unwrap_or_default();
+        let mut meta = json!({"source": item.as_ref().map(|i| i.feed.url.clone())});
+        if let Some(d) = detail {
+            meta["developer"] = json!(d.game.author);
+            meta["description"] = json!(truncate(&d.game.description, MAX_META_DESC));
+            if let Some(y) = d.game.year {
+                meta["year"] = json!(y);
+            }
+        }
+        let cover = detail.and_then(|d| d.cover.clone()).or_else(|| self.itch.cache().image(&cover_stem(id)));
+        self.jobs.insert(id.to_string(), Job::Installing(100));
+        self.patch_button(id);
+        self.ask(
+            "rom.install",
+            json!({"system": done.system, "file": done.file, "name": title, "cover": cover, "meta": meta}),
+            Pending::Install { id: id.to_string(), done },
+        );
+    }
+
+    fn play(&mut self, id: &str) {
+        let Some(g) = self.state.installed.get(id).filter(|g| !g.game_key.is_empty()) else { return };
+        let params = json!({"system": g.system, "game_key": g.game_key});
+        self.ask("game.launch", params, Pending::Launch);
+    }
+
+    fn remove(&mut self, id: &str) {
+        let Some(g) = self.state.installed.get(id).cloned() else { return };
+        self.jobs.insert(id.to_string(), Job::Removing);
+        match g.port {
+            Some(name) => self.ask("port.remove", json!({"name": name}), Pending::Remove { id: id.to_string() }),
+            None => self.ask("rom.remove", json!({"game_key": g.game_key}), Pending::Remove { id: id.to_string() }),
+        }
+        self.refresh(id);
+    }
+}
+
+// ---- small helpers ------------------------------------------------------------
+
+fn port_item(p: &Port) -> Item {
+    Item {
+        system: "ports".into(),
+        feed: FeedItem {
+            id: format!("port:{}", p.name),
+            url: p.itch_url.clone(),
+            title: p.title.clone(),
+            summary: p.porters.join(", "),
+            image: None,
+            price_cents: u32::from(p.availability == "paid"),
+            currency: String::new(),
+            published: p.updated.clone(),
+        },
+    }
+}
+
+fn chip_label(id: &str) -> &'static str {
+    match id {
+        // A name, the same in every language.
+        "ports" => "PortMaster",
+        other => systems::by_id(other).map_or("", |s| s.label),
+    }
+}
+
+fn sort_label(sort: Sort) -> &'static str {
+    match sort {
+        Sort::Popular => "@sort.popular",
+        Sort::New => "@sort.new",
+        Sort::Az => "@sort.az",
+    }
+}
+
+fn footer(n: usize) -> Value {
+    if n == 0 {
+        json!("@footer.empty")
+    } else {
+        protocol::text("@footer.count", json!({"n": n}))
+    }
+}
+
+fn fact(title: &str, value: Value, tone: Option<&str>) -> Value {
+    let mut f = json!({"title": title, "value": value});
+    if let Some(t) = tone {
+        f["tone"] = json!(t);
+    }
+    f
+}
+
+fn qr_button() -> Value {
+    json!({"id": "page", "label": "@qr.page", "icon": "qr-code", "action": "show-qr"})
+}
+
+fn price_text(item: &FeedItem) -> String {
+    let amount = format!("{}.{:02}", item.price_cents / 100, item.price_cents % 100);
+    match item.currency.as_str() {
+        "USD" | "" => format!("${amount}"),
+        c => format!("{amount} {c}"),
+    }
+}
+
+fn human_size(bytes: u64) -> String {
+    match bytes {
+        0 => "—".into(),
+        b if b < 1024 * 1024 => format!("{} KB", b.div_ceil(1024)),
+        b => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+    }
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_string(),
+    }
+}
+
+/// `rom.list`/`port.list` answers: a bare array or `{"<field>": [...]}`, of
+/// strings or of objects carrying `key`.
+fn list_of(v: &Value, field: &str, key: &str) -> Vec<String> {
+    let array = v.as_array().or_else(|| v.get(field).and_then(Value::as_array));
+    array
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.as_str().or_else(|| e.get(key).and_then(Value::as_str)).map(str::to_string))
+        .collect()
+}

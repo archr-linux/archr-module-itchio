@@ -101,7 +101,7 @@ pub fn parse(json: &str) -> Result<Vec<Port>, String> {
         .ports
         .into_iter()
         .filter(|(_, e)| e.attr.rtr)
-        .filter(|(_, e)| e.attr.arch.as_ref().map_or(true, |a| a.is_empty() || a.iter().any(|x| x == "aarch64")))
+        .filter(|(_, e)| e.attr.arch.as_ref().is_none_or(|a| a.is_empty() || a.iter().any(|x| x == "aarch64")))
         .filter_map(|(name, e)| {
             let a = e.attr;
             let desc = a.desc.unwrap_or_default();
