@@ -5,6 +5,7 @@ mod common;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use archr_itchio::http::Method;
 use archr_itchio::itch::{Error, Itch};
@@ -23,13 +24,17 @@ fn tobu_site(zip: Vec<u8>) -> Arc<Fake> {
     f
 }
 
+fn later() -> Instant {
+    Instant::now() + Duration::from_secs(600)
+}
+
 fn all(_: &str) -> bool {
     true
 }
 
 fn run(itch: &Itch, url: &str, listed: &str) -> Result<archr_itchio::itch::Downloaded, Error> {
     let mut seen = Vec::new();
-    let r = itch.download(url, Some("token"), listed, &all, &AtomicBool::new(false), &mut |p| seen.push(p));
+    let r = itch.download(url, Some("token"), listed, &all, &AtomicBool::new(false), later(), &mut |p| seen.push(p));
     if r.is_ok() {
         assert_eq!(seen.last(), Some(&100));
     }
@@ -61,7 +66,7 @@ fn zip_without_a_rom_is_no_file() {
     let itch = Itch::new(tobu_site(fixture_bytes("sample-rom.zip")), &home);
     // Listed as NES, and the GB system switched off: nothing fits.
     let only_nes = |s: &str| s == "nes";
-    let r = itch.download(TOBU, None, "nes", &only_nes, &AtomicBool::new(false), &mut |_| {});
+    let r = itch.download(TOBU, None, "nes", &only_nes, &AtomicBool::new(false), later(), &mut |_| {});
     assert_eq!(r.unwrap_err(), Error::NoFile);
 }
 
@@ -119,7 +124,19 @@ fn files_over_the_launchers_limit_are_refused() {
 fn a_cancelled_download_keeps_its_part() {
     let home = temp_home("cancel");
     let itch = Itch::new(Fake::site(), &home);
-    let r = itch.download(OPOSSUM, None, "gb", &all, &AtomicBool::new(true), &mut |_| {});
+    let r = itch.download(OPOSSUM, None, "gb", &all, &AtomicBool::new(true), later(), &mut |_| {});
     assert_eq!(r.unwrap_err(), Error::Cancelled);
     assert!(home.join("downloads/.3100619.part").exists());
+}
+
+#[test]
+fn a_download_past_its_deadline_stops_and_resumes_later() {
+    let home = temp_home("deadline");
+    let itch = Itch::new(Fake::site(), &home);
+    let r = itch.download(OPOSSUM, None, "gb", &all, &AtomicBool::new(false), Instant::now(), &mut |_| {});
+    assert_eq!(r.unwrap_err(), Error::TooSlow);
+    assert!(home.join("downloads/.3100619.part").exists(), "kept for the next press");
+    // The next press, with a fresh budget, finishes it.
+    let done = run(&itch, OPOSSUM, "gb").unwrap();
+    assert_eq!(std::fs::read(home.join(done.file)).unwrap(), b"GBC ROM BYTES");
 }

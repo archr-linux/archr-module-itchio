@@ -4,6 +4,7 @@
 //! state or write to stdout.
 
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use crate::catalog::{self, Item, Source};
 use crate::game::GameDetail;
@@ -37,6 +38,10 @@ pub enum Done {
     Progress { id: String, percent: u8 },
     Downloaded { id: String, result: Result<Downloaded, Error> },
 }
+
+/// A press of Download lets the module install for 10 minutes; the
+/// download must end before that, with room for `rom.install` itself.
+pub const DOWNLOAD_BUDGET: Duration = Duration::from_secs(9 * 60);
 
 /// Screenshots fetched for a detail page.
 const MAX_SHOTS: usize = 4;
@@ -127,10 +132,11 @@ impl Task {
                 }
             }
             Task::Download { id, url, csrf, listed, enabled } => {
+                let deadline = Instant::now() + DOWNLOAD_BUDGET;
                 let enabled_fn = |s: &str| enabled.contains(&s);
                 let result = {
                     let mut progress = |percent| emit(Done::Progress { id: id.clone(), percent });
-                    itch.download(&url, csrf.as_deref(), &listed, &enabled_fn, cancel, &mut progress)
+                    itch.download(&url, csrf.as_deref(), &listed, &enabled_fn, cancel, deadline, &mut progress)
                 };
                 emit(Done::Downloaded { id, result });
             }

@@ -129,7 +129,7 @@ fn download_install_play_remove() {
     assert!(facts.contains(&json!({"title":"@fact.price","value":"@price.pwyw","tone":"good"})));
     assert!(facts.contains(&json!({"title":"@fact.size","value":"512 kB"})));
     let buttons: Vec<&str> = detail["params"]["buttons"].as_array().unwrap().iter().map(|b| b["action"].as_str().unwrap()).collect();
-    assert_eq!(buttons, ["download", "show-qr"]);
+    assert_eq!(buttons, ["download"], "no QR: the launcher has no screen.qr");
 
     h.clear();
     h.send(request(9, "action.invoke", json!({"action":"download","context":{"screen":format!("game:{OPOSSUM}")}})));
@@ -165,27 +165,82 @@ fn download_install_play_remove() {
     h.send(request(10, "action.invoke", json!({"action":"play","context":{"screen":format!("game:{OPOSSUM}")}})));
     assert_eq!(h.last("game.launch")["params"], json!({"system":"gbc","game_key":"gbc/Opossum Country.gbc"}));
 
+    // The launcher asks the user; we send the request straight away.
+    h.clear();
     h.send(request(11, "action.invoke", json!({"action":"remove","context":{"screen":format!("game:{OPOSSUM}")}})));
-    let confirm = h.last("screen.confirm");
-    assert_eq!(confirm["params"]["id"], format!("remove:{OPOSSUM}"));
-    h.send(call("screen.answer", json!({"id":format!("remove:{OPOSSUM}"),"yes":true})));
+    assert!(h.sent("screen.confirm").is_empty());
     assert_eq!(h.last("rom.remove")["params"], json!({"game_key":"gbc/Opossum Country.gbc"}));
+    // "No" in the launcher's dialog: nothing changes.
     let id = h.request_id("rom.remove");
-    h.answer(id, json!({}));
+    h.answer(id, json!({"removed": false}));
+    assert_eq!(h.last("screen.show")["params"]["buttons"][0]["action"], "play");
+    assert!(h.sent("screen.toast").is_empty());
+    h.send(request(12, "action.invoke", json!({"action":"remove","context":{"screen":format!("game:{OPOSSUM}")}})));
+    let id = h.request_id("rom.remove");
+    h.answer(id, json!({"removed": true}));
+    assert_eq!(h.last("screen.toast")["params"]["text"], "@toast.removed");
     assert_eq!(h.last("screen.show")["params"]["buttons"][0]["action"], "download");
 }
 
-#[test]
-fn install_refused_by_the_launcher() {
-    let mut h = started("refused", json!({}));
+fn refused_install(name: &str, error: Value) -> Harness {
+    let mut h = started(name, json!({}));
     h.send(call("screen.select", json!({"item":OPOSSUM})));
     h.send(request(2, "action.invoke", json!({"action":"download","context":{"item":OPOSSUM}})));
     let id = h.request_id("rom.install");
-    h.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,"message":"quota"}}));
-    let toast = h.last("screen.toast");
-    assert_eq!(toast["params"]["tone"], "bad");
-    assert_eq!(toast["params"]["text"]["args"]["detail"], "quota");
+    h.clear();
+    h.send(json!({"jsonrpc":"2.0","id":id,"error":error}));
     assert_eq!(h.last("screen.show")["params"]["buttons"][0]["action"], "download");
+    h
+}
+
+#[test]
+fn install_without_a_recent_press() {
+    let h = refused_install("denied", json!({"code":-32001,"message":"no user action"}));
+    assert_eq!(h.last("screen.toast")["params"], json!({"text":"@error.no_action","tone":"bad"}));
+}
+
+#[test]
+fn install_over_the_quota() {
+    let h = refused_install("quota", json!({"code":-32003,"message":"quota"}));
+    assert_eq!(h.last("screen.toast")["params"]["text"], "@error.quota");
+    // The space row is refreshed.
+    assert!(!h.sent("rom.list").is_empty());
+    let h = refused_install("quota2", json!({"code":-32000,"message":"module quota of 2 GiB exceeded"}));
+    assert_eq!(h.last("screen.toast")["params"]["text"], "@error.quota");
+}
+
+#[test]
+fn install_refused_for_another_reason() {
+    let h = refused_install("other", json!({"code":-32000,"message":"disk full"}));
+    let toast = h.last("screen.toast");
+    assert_eq!(toast["params"]["text"], json!({"key":"@error.install","args":{"detail":"disk full"}}));
+}
+
+#[test]
+fn used_space_goes_to_the_settings_row() {
+    let mut h = started("space", json!({}));
+    let id = h.request_id("rom.list");
+    h.answer(id, json!({"games": [], "used": 512 * 1024 * 1024u64, "limit": 2048u64 * 1024 * 1024}));
+    let row = h.last("ui.update");
+    assert_eq!(row["params"]["target"], "row:espaco");
+    assert_eq!(row["params"]["value"], json!({"key":"@row.space_value","args":{"used":"512.0 MB","limit":"2048.0 MB"}}));
+    assert_eq!(row["params"]["progress"], 25);
+}
+
+#[test]
+fn qr_button_only_with_the_capability() {
+    let mut h = Harness::new("qr", Fake::site(), json!({}));
+    h.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"settings":{},"capabilities":["screen.qr"]}}));
+    h.send(call("screen.select", json!({"item":OPOSSUM})));
+    let buttons = h.last("screen.show")["params"]["buttons"].clone();
+    assert_eq!(buttons.as_array().unwrap().last().unwrap()["action"], "show-qr");
+    h.send(request(2, "action.invoke", json!({"action":"show-qr","context":{"item":OPOSSUM}})));
+    assert_eq!(h.last("screen.qr")["params"]["value"], "https://benjelter.itch.io/opossum-country");
+
+    let mut h = started("noqr", json!({}));
+    h.send(call("screen.select", json!({"item":OPOSSUM})));
+    h.send(request(2, "action.invoke", json!({"action":"show-qr","context":{"item":OPOSSUM}})));
+    assert!(h.sent("screen.qr").is_empty());
 }
 
 #[test]
@@ -194,7 +249,7 @@ fn paid_game_has_no_download() {
     h.send(call("screen.select", json!({"item":"2think/glory-hunters"})));
     let detail = h.last("screen.show");
     let actions: Vec<&str> = detail["params"]["buttons"].as_array().unwrap().iter().map(|b| b["action"].as_str().unwrap()).collect();
-    assert_eq!(actions, ["show-qr"]);
+    assert!(actions.is_empty());
     assert!(detail["params"]["facts"].as_array().unwrap().contains(&json!({"title":"@fact.price","value":"$5.00 USD"})));
     h.send(request(3, "action.invoke", json!({"action":"download","context":{"item":"2think/glory-hunters"}})));
     assert_eq!(h.last("screen.toast")["params"]["text"], "@error.not_free");
@@ -223,7 +278,7 @@ fn a_page_that_reveals_filtered_content_hides_the_game() {
     assert_eq!(detail["params"]["image"], Value::Null);
     assert_eq!(detail["params"]["gallery"], json!([]));
     let actions: Vec<&str> = detail["params"]["buttons"].as_array().unwrap().iter().map(|b| b["action"].as_str().unwrap()).collect();
-    assert_eq!(actions, ["show-qr"]);
+    assert!(actions.is_empty());
     h.send(request(2, "action.invoke", json!({"action":"download","context":{"item":OPOSSUM}})));
     assert!(h.sent("rom.install").is_empty());
 }
@@ -256,7 +311,11 @@ fn portmaster_chip_and_install() {
     let detail = h.last("screen.show");
     assert!(detail["params"]["facts"].as_array().unwrap().contains(&json!({"title":"@fact.porter","value":"tabreturn"})));
     assert!(detail["params"]["text"].as_str().unwrap().starts_with("Nara the frog"));
+    h.clear();
     h.send(request(4, "action.invoke", json!({"action":"download","context":{"item":"port:100liljumps.zip"}})));
+    // Sent with the reply to the press, before any network work (5 s rule).
+    assert_eq!(h.out[0]["id"], 4);
+    assert_eq!(h.out[1]["method"], "port.install");
     assert_eq!(h.last("port.install")["params"], json!({"name":"100liljumps.zip"}));
     assert!(h.sent("rom.install").is_empty(), "the module never downloads ports");
 
@@ -269,7 +328,6 @@ fn portmaster_chip_and_install() {
     h.answer(id, json!({"game_key":"ports/100 Lil Jumps.sh"}));
     assert_eq!(h.last("screen.show")["params"]["buttons"][0]["action"], "play");
     h.send(request(6, "action.invoke", json!({"action":"remove","context":{"item":"port:100liljumps.zip"}})));
-    h.send(call("screen.answer", json!({"id":"remove:port:100liljumps.zip","yes":true})));
     assert_eq!(h.last("port.remove")["params"], json!({"name":"100liljumps.zip"}));
 }
 
@@ -323,4 +381,43 @@ fn unknown_methods_and_shutdown() {
     h.send(request(43, "shutdown", json!({})));
     assert_eq!(h.out.last().unwrap(), &json!({"jsonrpc":"2.0","id":43,"result":{}}));
     assert!(h.app.finished);
+}
+
+#[test]
+fn a_port_already_installed_by_portmaster() {
+    let mut h = started("external", json!({}));
+    h.send(call("screen.chip", json!({"screen":"catalog","chip":"ports"})));
+    h.send(call("screen.select", json!({"item":"port:6feetunder.zip"})));
+    h.send(request(2, "action.invoke", json!({"action":"download","context":{"item":"port:6feetunder.zip"}})));
+    let id = h.request_id("port.install");
+    h.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"already installed by PortMaster"}}));
+    assert_eq!(h.last("screen.toast")["params"]["text"], "@toast.already_portmaster");
+    let detail = h.last("screen.show");
+    assert!(detail["params"]["facts"].as_array().unwrap().contains(&json!({"title":"@fact.install","value":"@fact.already_portmaster","tone":"info"})));
+    assert!(detail["params"]["buttons"].as_array().unwrap().is_empty(), "not ours: no Remove, no Download");
+    let badge = h.sent("screen.patch").into_iter().rev().find(|p| p["params"]["target"] == "item:port:6feetunder.zip").unwrap();
+    assert_eq!(badge["params"]["badge"], "@badge.portmaster");
+    // Remembered across openings, and never sent to port.remove.
+    let home = h.home.clone();
+    let mut h = Harness::at(home, Fake::site(), json!({}));
+    h.initialize(json!({}));
+    let id = h.request_id("port.list");
+    h.answer(id, json!({"ports": []}));
+    h.send(call("screen.chip", json!({"screen":"catalog","chip":"ports"})));
+    let item = h.items("catalog").into_iter().find(|i| i["id"] == "port:6feetunder.zip").unwrap();
+    assert_eq!(item["badge"], "@badge.portmaster");
+    h.send(request(3, "action.invoke", json!({"action":"remove","context":{"item":"port:6feetunder.zip"}})));
+    h.send(request(4, "action.invoke", json!({"action":"download","context":{"item":"port:6feetunder.zip"}})));
+    assert!(h.sent("port.remove").is_empty() && h.sent("port.install").is_empty());
+}
+
+#[test]
+fn a_port_whose_itch_page_cannot_be_read() {
+    let mut h = started("portnopage", json!({}));
+    h.send(call("screen.chip", json!({"screen":"catalog","chip":"ports"})));
+    h.send(call("screen.select", json!({"item":"port:6feetunder.zip"})));
+    let detail = h.last("screen.show");
+    assert!(detail["params"]["text"].as_str().unwrap().len() > 10, "PortMaster's description");
+    assert!(detail["params"]["facts"].as_array().unwrap().iter().any(|f| f["title"] == "@fact.porter"));
+    assert_eq!(detail["params"]["buttons"][0]["action"], "download");
 }

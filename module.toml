@@ -114,9 +114,14 @@ subtitle = "@sys.ports_sub"
 default = true
 
 [[settings.pages.rows]]
+type = "progress"
+id = "espaco"
+label = "@row.space"
+section = "@section.storage"
+
+[[settings.pages.rows]]
 type = "action"
 action = "clear-cache"
 label = "@row.clear_cache"
 subtitle = "@row.clear_cache_sub"
-section = "@section.storage"
 confirm = "@confirm.clear_cache"

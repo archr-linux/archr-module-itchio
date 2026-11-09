@@ -3,7 +3,7 @@
 //! keeps its own record of installed games (`rom.list`); ours only maps
 //! them back to itch.io pages.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,10 @@ pub struct State {
     /// By catalog item id (`author/slug`, or `port:<name>`).
     #[serde(default)]
     pub installed: BTreeMap<String, Installed>,
+    /// Ports the launcher refused to install because PortMaster already
+    /// has them (installed outside the app; never removed by us).
+    #[serde(default)]
+    pub external_ports: BTreeSet<String>,
     #[serde(skip)]
     path: PathBuf,
 }

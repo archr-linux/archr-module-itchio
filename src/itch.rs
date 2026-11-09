@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -38,6 +38,10 @@ pub enum Error {
     NoFile,
     TooLarge,
     Cancelled,
+    /// The download outlived `deadline`: the launcher's install permission
+    /// from the user's press would have expired. The partial file stays and
+    /// the next press resumes it.
+    TooSlow,
     Other(String),
 }
 
@@ -203,6 +207,7 @@ impl Itch {
     /// Runs the free download flow (see `download.rs`) and leaves a ROM in
     /// `HOME/downloads/`. A cancelled download keeps its partial file and
     /// resumes next time.
+    #[allow(clippy::too_many_arguments)] // the flow's inputs, all plain values
     pub fn download(
         &self,
         game_url: &str,
@@ -210,6 +215,7 @@ impl Itch {
         listed: &str,
         enabled: &dyn Fn(&str) -> bool,
         cancel: &AtomicBool,
+        deadline: Instant,
         progress: &mut dyn FnMut(u8),
     ) -> Result<Downloaded, Error> {
         let form = [("csrf_token", csrf.unwrap_or("")), ("suggested_amount", "0")];
@@ -241,7 +247,7 @@ impl Itch {
                 }
             };
             let part = downloads.join(format!(".{}.part", upload.id));
-            let etag = self.fetch(&cdn, &part, cancel, progress)?;
+            let etag = self.fetch(&cdn, &part, cancel, deadline, progress)?;
             let _ = fs::remove_file(part.with_extension("etag"));
             let (name, system) = match system {
                 Some(system) => {
@@ -273,7 +279,14 @@ impl Itch {
 
     /// Streams `url` into `part`, resuming what is there when the server
     /// still has the same file (same `ETag`). Returns the `ETag`.
-    fn fetch(&self, url: &str, part: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(u8)) -> Result<Option<String>, Error> {
+    fn fetch(
+        &self,
+        url: &str,
+        part: &Path,
+        cancel: &AtomicBool,
+        deadline: Instant,
+        progress: &mut dyn FnMut(u8),
+    ) -> Result<Option<String>, Error> {
         let etag_path = part.with_extension("etag");
         let old_etag = fs::read_to_string(&etag_path).ok();
         for attempt in 0..2 {
@@ -311,6 +324,9 @@ impl Itch {
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Error::Cancelled);
+                }
+                if Instant::now() >= deadline {
+                    return Err(Error::TooSlow);
                 }
                 let n = body.read(&mut buf).map_err(|_| Error::Offline)?;
                 if n == 0 {

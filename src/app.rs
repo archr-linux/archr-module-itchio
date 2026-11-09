@@ -14,7 +14,7 @@ use crate::feed::FeedItem;
 use crate::game::{GameDetail, Price};
 use crate::itch::{Downloaded, Error, Itch};
 use crate::ports::Port;
-use crate::protocol::{self, Incoming};
+use crate::protocol::{self, Incoming, RpcError};
 use crate::settings::{self, Content, Hidden, Settings, Sort};
 use crate::state::{Installed, State};
 use crate::systems;
@@ -80,6 +80,8 @@ pub struct App {
     next_id: u64,
     open: Option<String>,
     offline_shown: bool,
+    /// The launcher draws `screen.qr` (listed in `initialize.capabilities`).
+    qr: bool,
 }
 
 impl App {
@@ -108,6 +110,7 @@ impl App {
             next_id: 1,
             open: None,
             offline_shown: false,
+            qr: false,
         }
     }
 
@@ -151,6 +154,7 @@ impl App {
                     self.settings = Settings::from_json(v);
                     self.sort = self.settings.sort;
                 }
+                self.qr = has_capability(params.get("capabilities"), "screen.qr");
                 if let Some(id) = &id {
                     self.out.push(protocol::reply(id, json!({"ready": true})));
                 }
@@ -280,10 +284,6 @@ impl App {
                 self.settings.adult = false;
                 self.ask("settings.set", json!({"key": "adult", "value": false}), Pending::SettingsSet);
             }
-        } else if let Some(item) = id.strip_prefix("remove:") {
-            if yes {
-                self.remove(item);
-            }
         }
     }
 
@@ -308,15 +308,9 @@ impl App {
             }
             ("download", Some(id)) => self.download(&id),
             ("play", Some(id)) => self.play(&id),
-            ("remove", Some(id)) => {
-                let name = self.find(&id).map(|i| i.feed.title.clone()).unwrap_or_default();
-                self.send(
-                    "screen.confirm",
-                    json!({"id": format!("remove:{id}"), "text": protocol::text("@confirm.remove", json!({"name": name})),
-                           "yes": "@remove", "no": "@cancel"}),
-                );
-            }
-            ("show-qr", Some(id)) => {
+            // The launcher asks the user itself before removing.
+            ("remove", Some(id)) => self.remove(&id),
+            ("show-qr", Some(id)) if self.qr => {
                 if let Some(item) = self.find(&id).cloned() {
                     self.send("screen.qr", json!({"title": item.feed.title, "value": item.feed.url, "text": "@qr.text"}));
                 }
@@ -327,10 +321,11 @@ impl App {
 
     // ---- answers to our requests ----------------------------------------
 
-    fn answer(&mut self, id: u64, result: Result<Value, String>) {
+    fn answer(&mut self, id: u64, result: Result<Value, RpcError>) {
         let Some(pending) = self.pending.remove(&id) else { return };
         match (pending, result) {
             (Pending::RomList, Ok(v)) => {
+                self.show_space(&v);
                 let keys = list_of(&v, "games", "game_key");
                 if self.state.retain_present(&keys, None) {
                     self.state.save();
@@ -361,7 +356,7 @@ impl App {
                         self.installed(&id, installed);
                     }
                     Ok(None) => self.toast(protocol::text("@error.install", json!({"detail": "no game_key"})), "bad"),
-                    Err(e) => self.toast(protocol::text("@error.install", json!({"detail": e})), "bad"),
+                    Err(e) => self.install_failed(&e),
                 }
                 self.refresh(&id);
             }
@@ -374,24 +369,33 @@ impl App {
                             Installed { system: "ports".into(), game_key, upload_id: 0, etag: None, port: Some(name) };
                         self.installed(&id, installed);
                     }
-                    Err(e) => self.toast(protocol::text("@error.install", json!({"detail": e})), "bad"),
+                    // A port installed outside the app is not ours to manage.
+                    Err(e) if e.message.to_ascii_lowercase().contains("already") => {
+                        self.state.external_ports.insert(name);
+                        self.state.save();
+                        self.toast(json!("@toast.already_portmaster"), "info");
+                    }
+                    Err(e) => self.install_failed(&e),
                 }
                 self.refresh(&id);
             }
             (Pending::Remove { id }, result) => {
                 self.jobs.remove(&id);
                 match result {
+                    // `false`: the user said no in the launcher's dialog.
+                    Ok(v) if v.get("removed").and_then(Value::as_bool) == Some(false) => {}
                     Ok(_) => {
                         self.state.installed.remove(&id);
                         self.state.save();
                         self.summary();
                         self.toast(json!("@toast.removed"), "info");
+                        self.ask("rom.list", json!({}), Pending::RomList);
                     }
-                    Err(e) => self.toast(protocol::text("@error.remove", json!({"detail": e})), "bad"),
+                    Err(e) => self.toast(protocol::text("@error.remove", json!({"detail": e.message})), "bad"),
                 }
                 self.refresh(&id);
             }
-            (Pending::Launch, Err(e)) => self.toast(protocol::text("@error.launch", json!({"detail": e})), "bad"),
+            (Pending::Launch, Err(e)) => self.toast(protocol::text("@error.launch", json!({"detail": e.message})), "bad"),
             (Pending::Launch | Pending::SettingsSet, _) => {}
         }
     }
@@ -400,8 +404,33 @@ impl App {
         self.state.installed.insert(id.to_string(), installed);
         self.state.save();
         self.summary();
+        self.ask("rom.list", json!({}), Pending::RomList);
         let name = self.find(id).map(|i| i.feed.title.clone()).unwrap_or_default();
         self.toast(protocol::text("@toast.installed", json!({"name": name})), "good");
+    }
+
+    fn install_failed(&mut self, e: &RpcError) {
+        let lower = e.message.to_ascii_lowercase();
+        if e.code == protocol::DENIED {
+            self.toast(json!("@error.no_action"), "bad");
+        } else if e.code == protocol::LIMIT || lower.contains("quota") {
+            self.toast(json!("@error.quota"), "bad");
+            self.ask("rom.list", json!({}), Pending::RomList);
+        } else {
+            self.toast(protocol::text("@error.install", json!({"detail": e.message})), "bad");
+        }
+    }
+
+    /// `rom.list` brings the space this module's games use (ROMs and ports)
+    /// and its quota; the settings page shows it.
+    fn show_space(&mut self, v: &Value) {
+        let (Some(used), Some(limit)) = (v.get("used").and_then(Value::as_u64), v.get("limit").and_then(Value::as_u64))
+        else {
+            return;
+        };
+        let value = protocol::text("@row.space_value", json!({"used": human_size(used), "limit": human_size(limit)}));
+        let progress = (used.saturating_mul(100) / limit.max(1)).min(100);
+        self.send("ui.update", json!({"target": "row:espaco", "value": value, "progress": progress}));
     }
 
     fn rom_keys(&self) -> Vec<String> {
@@ -500,6 +529,7 @@ impl App {
             Error::NotFree(_) => "@error.not_free",
             Error::NoFile => "@error.no_file",
             Error::TooLarge => "@error.too_large",
+            Error::TooSlow => "@error.too_slow",
             Error::Cancelled => return,
             Error::Parse(_) | Error::Other(_) => fallback,
         };
@@ -653,6 +683,11 @@ impl App {
         self.lists.values().flat_map(|l| l.items.iter()).find(|i| i.feed.id == id)
     }
 
+    /// A port the user installed with PortMaster itself, outside the app.
+    fn external(&self, id: &str) -> bool {
+        id.strip_prefix("port:").is_some_and(|n| self.state.external_ports.contains(n))
+    }
+
     fn port(&self, id: &str) -> Option<&Port> {
         let name = id.strip_prefix("port:")?;
         self.ports.iter().flatten().find(|p| p.name == name)
@@ -692,6 +727,9 @@ impl App {
         }
         if self.state.installed.contains_key(id) {
             return (json!("@badge.installed"), "good");
+        }
+        if self.external(id) {
+            return (json!("@badge.portmaster"), "good");
         }
         if let Some(port) = self.port(id) {
             return match port.availability.as_str() {
@@ -759,17 +797,26 @@ impl App {
             "text": port.as_ref().map(|p| p.description.clone()).unwrap_or_else(|| item.feed.summary.clone()),
             "facts": [], "buttons": [],
         });
-        if let Some(e) = self.failed.get(id) {
-            screen["text"] = json!(if *e == Error::Offline { "@error.offline_game" } else { "@error.read" });
-            screen["buttons"] = json!([qr_button()]);
-            self.send("screen.show", screen);
-            return;
-        }
-        let Some(d) = detail else {
-            self.send("screen.show", screen);
-            return;
+        // A port does not need its itch.io page: PortMaster's entry says
+        // what we show, the page only adds images and content flags.
+        let fallback;
+        let game = match (detail, self.failed.get(id), &port) {
+            (Some(d), _, _) => &d.game,
+            (None, Some(_), Some(p)) => {
+                fallback = port_game(p);
+                &fallback
+            }
+            (None, Some(e), None) => {
+                screen["text"] = json!(if *e == Error::Offline { "@error.offline_game" } else { "@error.read" });
+                screen["buttons"] = json!(self.qr_button().into_iter().collect::<Vec<_>>());
+                self.send("screen.show", screen);
+                return;
+            }
+            (None, None, _) => {
+                self.send("screen.show", screen);
+                return;
+            }
         };
-        let game = &d.game;
         if let Some(reason) = self.hidden_reason(&item) {
             let text = match reason {
                 Hidden::Adult => "@hidden.adult",
@@ -779,7 +826,7 @@ impl App {
             screen["image"] = Value::Null;
             screen["gallery"] = json!([]);
             screen["text"] = json!(text);
-            screen["buttons"] = json!([qr_button()]);
+            screen["buttons"] = json!(self.qr_button().into_iter().collect::<Vec<_>>());
             self.send("screen.show", screen);
             return;
         }
@@ -797,7 +844,8 @@ impl App {
                 facts.push(fact("@fact.genre", json!(p.genres.join(", ")), None));
             }
             facts.push(fact("@fact.size", json!(human_size(p.size)), None));
-            facts.push(fact("@fact.install", json!("@fact.by_portmaster"), Some("info")));
+            let by = if self.external(id) { "@fact.already_portmaster" } else { "@fact.by_portmaster" };
+            facts.push(fact("@fact.install", json!(by), Some("info")));
         } else {
             facts.push(match &game.price {
                 Price::Free => fact("@fact.price", json!("@price.free"), Some("good")),
@@ -842,13 +890,18 @@ impl App {
                 }
                 buttons.push(json!({"id": "remove", "label": "@remove", "icon": "trash-2", "action": "remove"}));
             }
+                (None, None) if is_port && self.external(id) => {}
             (None, None) if is_port || game.price.downloadable() => {
                 buttons.push(json!({"id": "get", "label": "@download", "icon": "download", "action": "download"}))
             }
             (None, None) => {}
         }
-        buttons.push(qr_button());
+        buttons.extend(self.qr_button());
         buttons
+    }
+
+    fn qr_button(&self) -> Option<Value> {
+        self.qr.then(|| json!({"id": "page", "label": "@qr.page", "icon": "qr-code", "action": "show-qr"}))
     }
 
     fn patch_button(&mut self, id: &str) {
@@ -866,7 +919,7 @@ impl App {
     // ---- download, install, play, remove ------------------------------------
 
     fn download(&mut self, id: &str) {
-        if self.jobs.contains_key(id) || self.state.installed.contains_key(id) {
+        if self.jobs.contains_key(id) || self.state.installed.contains_key(id) || self.external(id) {
             return;
         }
         let Some(item) = self.find(id).cloned() else { return };
@@ -963,6 +1016,25 @@ fn port_item(p: &Port) -> Item {
     }
 }
 
+/// What a port's detail shows when its itch.io page cannot be read.
+fn port_game(p: &Port) -> GameDetail {
+    GameDetail {
+        game_id: 0,
+        title: p.title.clone(),
+        author: String::new(),
+        description: p.description.clone(),
+        cover: None,
+        screenshots: Vec::new(),
+        price: if p.availability == "paid" { Price::Paid(String::new()) } else { Price::Free },
+        adult: false,
+        tags: Vec::new(),
+        genre: None,
+        year: None,
+        files: Vec::new(),
+        csrf: None,
+    }
+}
+
 fn chip_label(id: &str) -> &'static str {
     match id {
         // A name, the same in every language.
@@ -995,8 +1067,13 @@ fn fact(title: &str, value: Value, tone: Option<&str>) -> Value {
     f
 }
 
-fn qr_button() -> Value {
-    json!({"id": "page", "label": "@qr.page", "icon": "qr-code", "action": "show-qr"})
+/// `capabilities` as a list of names or an object of flags.
+fn has_capability(caps: Option<&Value>, name: &str) -> bool {
+    match caps {
+        Some(Value::Array(a)) => a.iter().any(|c| c.as_str() == Some(name)),
+        Some(Value::Object(o)) => o.get(name).is_some_and(|v| v.as_bool() != Some(false) && !v.is_null()),
+        _ => false,
+    }
 }
 
 fn price_text(item: &FeedItem) -> String {

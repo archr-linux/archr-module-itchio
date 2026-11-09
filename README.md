@@ -23,17 +23,27 @@ launcher, com o tema do usuário. Especificação:
 - **Busca** (SELECT) nos títulos e resumos das primeiras páginas de cada
   lista e no catálogo do PortMaster.
 - **Detalhe**: capa, capturas (L/R), autor, ano, preço (grátis, "pague quanto
-  quiser" ou pago), tamanho, gênero e descrição; botões **Baixar**, **Jogar**,
-  **Remover** e **Página no itch.io** (QR).
+  quiser" ou pago), tamanho, gênero e descrição; botões **Baixar**, **Jogar** e
+  **Remover** (o launcher pergunta antes de remover). O botão **Página no
+  itch.io** (QR) só aparece quando o launcher anuncia `screen.qr` em
+  `initialize.capabilities`; nesta versão do launcher ele não existe.
 - **Baixar**: só jogos grátis e "pague quanto quiser", só arquivos com a
   extensão de um sistema ligado. Um `.zip` (ROM junto com manual e capa) é
   aberto e só a ROM vai para o launcher. O download retoma de onde parou
   (`Range`) se o app fechar no meio. Depois, `rom.install`; o launcher copia
-  a ROM, a capa e os dados para a biblioteca.
+  a ROM, a capa e os dados para a biblioteca. O launcher só aceita instalar
+  até 10 minutos depois de o usuário apertar Baixar: um download que passa de
+  9 minutos para e pede outro aperto, que continua do arquivo parcial.
 - **PortMaster**: jogos do itch.io que o catálogo público do PortMaster
   marca como prontos para rodar (`rtr`) em aarch64. O módulo não baixa nem
-  grava nada de port: pede `port.install` e o launcher roda o instalador do
-  próprio PortMaster.
+  grava nada de port: pede `port.install` no mesmo instante do aperto (o
+  launcher exige até 5 s) e o launcher roda o instalador do próprio
+  PortMaster. Um port que o usuário já instalou pelo PortMaster aparece como
+  "Já instalado pelo PortMaster", sem Remover. Sem a página do itch.io, o
+  detalhe do port sai só com os dados do PortMaster.
+- **Espaço**: ROMs e ports contam na cota de 2 GiB do módulo; a página de
+  ajustes mostra o uso (de `rom.list`) e uma instalação recusada pela cota
+  vira aviso.
 - **Sem rede**: listas, páginas e capas guardadas continuam valendo; o
   cabeçalho mostra "Sem conexão".
 
