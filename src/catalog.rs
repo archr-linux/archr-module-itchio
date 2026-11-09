@@ -71,17 +71,24 @@ pub fn sources(chip: &str, settings: &Settings, adult_allowed: bool) -> Vec<Sour
     out
 }
 
-/// Adds `incoming` to `list` without repeating a game; the first system
-/// that listed a game keeps it.
-pub fn merge(list: &mut Vec<Item>, incoming: Vec<Item>) -> Vec<Item> {
-    let mut added = Vec::new();
-    for item in incoming {
-        if !list.iter().any(|i| i.feed.id == item.feed.id) && !added.iter().any(|i: &Item| i.feed.id == item.feed.id) {
-            added.push(item);
+/// The list after another source's page arrived: the first `keep` items
+/// stay where they are (the pages loaded before, and what the user has
+/// seen, so the selected item does not move), the rest is the merged
+/// order of the parts of the page being loaded. A game appears once; the
+/// first place it gets keeps it.
+pub fn arrange(shown: &[Item], keep: usize, parts: &[Vec<Item>], sort: Sort) -> Vec<Item> {
+    let mut out: Vec<Item> = shown[..keep.min(shown.len())].to_vec();
+    let mut seen: std::collections::HashSet<String> = out.iter().map(|i| i.feed.id.clone()).collect();
+    // The kept games leave their sources first, so what follows them still
+    // takes turns between sources.
+    let rest: Vec<Vec<Item>> =
+        parts.iter().map(|p| p.iter().filter(|i| !seen.contains(&i.feed.id)).cloned().collect()).collect();
+    for item in interleave(rest, sort) {
+        if seen.insert(item.feed.id.clone()) {
+            out.push(item);
         }
     }
-    list.extend(added.iter().cloned());
-    added
+    out
 }
 
 /// One page of several sources as one list part: Popular takes the
@@ -187,6 +194,24 @@ mod tests {
         assert_eq!(titles(interleave(pages(), Sort::New)), ["b", "c", "d", "a", "e"]);
         assert_eq!(titles(interleave(pages(), Sort::Az)), ["a", "b", "c", "d", "e"]);
         assert!(interleave(vec![vec![], vec![]], Sort::Popular).is_empty());
+    }
+
+    #[test]
+    fn arranging_keeps_what_was_seen() {
+        let a = vec![item("gb", "a1", ""), item("gb", "a2", ""), item("gb", "a3", "")];
+        let b = vec![item("nes", "b1", ""), item("nes", "b2", "")];
+        let ids = |v: &[Item]| v.iter().map(|i| i.feed.title.clone()).collect::<Vec<_>>();
+        // First part alone.
+        let one = arrange(&[], 0, std::slice::from_ref(&a), Sort::Popular);
+        assert_eq!(ids(&one), ["a1", "a2", "a3"]);
+        // The second part interleaves after what was seen (two rows).
+        let two = arrange(&one, 2, &[a.clone(), b.clone()], Sort::Popular);
+        assert_eq!(ids(&two), ["a1", "a2", "a3", "b1", "b2"]);
+        // Nothing seen yet: the whole page is re-sorted.
+        assert_eq!(ids(&arrange(&one, 0, &[a.clone(), b.clone()], Sort::Popular)), ["a1", "b1", "a2", "b2", "a3"]);
+        // A game listed twice keeps its first place.
+        let again = arrange(&two, 5, &[a, b.clone(), b], Sort::Popular);
+        assert_eq!(ids(&again), ids(&two));
     }
 
     #[test]

@@ -41,6 +41,13 @@ struct List {
     loading: bool,
     /// The sources that may have another page.
     sources: Vec<Source>,
+    /// Items of the pages loaded before the one loading now; they stay put.
+    base: usize,
+    /// The parts of the page loading now, by source lane, in arrival order.
+    parts: Vec<(usize, Vec<Item>)>,
+    /// One past the furthest item the launcher has shown (`screen.visible`):
+    /// those stay put too, so the user's selection does not move.
+    seen: usize,
 }
 
 struct Detail {
@@ -538,7 +545,7 @@ impl App {
             self.ports_loading = false;
         }
         match done {
-            Done::ListPart { screen, generation, items } => self.list_part(&screen, generation, items),
+            Done::ListPart { screen, generation, lane, items } => self.list_part(&screen, generation, lane, items),
             Done::ListEnd { screen, generation, full, error } => {
                 let key = if screen == "search" { "search" } else { "catalog" };
                 let Some(list) = self.lists.get_mut(key).filter(|l| l.generation == generation) else { return };
@@ -699,7 +706,7 @@ impl App {
         if self.sort == Sort::New {
             items.sort_by(|a, b| b.feed.published.cmp(&a.feed.published));
         }
-        self.list_part("catalog", generation, items);
+        self.list_part("catalog", generation, 0, items);
         self.handle_done(Done::ListEnd { screen: "catalog".into(), generation, full: Vec::new(), error: None });
     }
 
@@ -710,6 +717,8 @@ impl App {
         }
         list.loading = true;
         list.page += 1;
+        list.base = list.items.len();
+        list.parts.clear();
         let page = list.page;
         self.load(screen, page);
     }
@@ -737,7 +746,7 @@ impl App {
             Vec::new()
         };
         if !ports.is_empty() {
-            self.list_part("search", generation, ports);
+            self.list_part("search", generation, usize::MAX, ports);
         }
         let sources = if self.chip == "ports" {
             Vec::new()
@@ -751,20 +760,50 @@ impl App {
         }
     }
 
-    fn list_part(&mut self, screen: &str, generation: u64, items: Vec<Item>) {
+    /// One source's page reached the list. When the new order only adds
+    /// at the end, the launcher gets an append; when it re-sorts what is
+    /// not seen yet, the screen is shown again in place (the launcher keeps
+    /// the cursor's row, which the kept prefix keeps on the same item).
+    fn list_part(&mut self, screen: &str, generation: u64, lane: usize, items: Vec<Item>) {
         let key = if screen == "search" { "search" } else { "catalog" };
         if self.lists.get(key).map(|l| l.generation) != Some(generation) {
             return;
         }
-        let visible: Vec<Item> = items.into_iter().filter(|i| self.hidden_reason(i).is_none()).collect();
+        let incoming: Vec<Item> = items.into_iter().filter(|i| self.hidden_reason(i).is_none()).collect();
+        let sort = if key == "search" { Sort::Popular } else { self.sort };
         let list = self.lists.get_mut(key).unwrap();
-        let added = catalog::merge(&mut list.items, visible);
-        if added.is_empty() {
-            return;
+        match list.parts.iter_mut().find(|(l, _)| *l == lane) {
+            Some((_, part)) => {
+                for item in incoming {
+                    if !part.iter().any(|i| i.feed.id == item.feed.id) {
+                        part.push(item);
+                    }
+                }
+            }
+            None => list.parts.push((lane, incoming)),
         }
-        let json: Vec<Value> = added.iter().map(|i| self.item_json(i)).collect();
-        for chunk in json.chunks(CHUNK) {
-            self.send("screen.patch", json!({"screen": key, "append": chunk}));
+        let parts: Vec<Vec<Item>> = list.parts.iter().map(|(_, p)| p.clone()).collect();
+        let keep = list.base.max(list.seen);
+        let arranged = catalog::arrange(&list.items, keep, &parts, sort);
+        let old = std::mem::replace(&mut list.items, arranged);
+        let loading = list.loading;
+        let now = &self.lists[key].items;
+        let same_start = now.len() >= old.len() && now.iter().zip(&old).all(|(a, b)| a.feed.id == b.feed.id);
+        if same_start {
+            if now.len() == old.len() {
+                return;
+            }
+            let json: Vec<Value> = now[old.len()..].iter().map(|i| self.item_json(i)).collect();
+            for chunk in json.chunks(CHUNK) {
+                self.send("screen.patch", json!({"screen": key, "append": chunk}));
+            }
+        } else {
+            self.show_list(key);
+        }
+        // Any show or patch ends the launcher's busy sign; keep it while
+        // sources are still on their way.
+        if loading {
+            self.send("screen.busy", json!({"text": if key == "search" { "@busy.search" } else { "@busy.list" }}));
         }
     }
 
@@ -789,6 +828,9 @@ impl App {
         let jobs: Vec<(String, String)> =
             wanted.into_iter().filter_map(|(_, item)| Some((item.feed.id.clone(), item.feed.image.clone()?))).collect();
         let generation = list.generation;
+        if let Some(list) = self.lists.get_mut(key) {
+            list.seen = list.seen.max(to + 1);
+        }
         self.window += 1;
         self.live.set_window(key, self.window);
         if !jobs.is_empty() {

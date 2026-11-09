@@ -36,7 +36,9 @@ pub enum Task {
 
 #[derive(Debug)]
 pub enum Done {
-    ListPart { screen: String, generation: u64, items: Vec<Item> },
+    /// One source's page (`lane`: the source's place in the task), as it
+    /// arrives; the app merges the parts into the list.
+    ListPart { screen: String, generation: u64, lane: usize, items: Vec<Item> },
     /// `full`: the sources whose page was full, so they may have another.
     ListEnd { screen: String, generation: u64, full: Vec<Source>, error: Option<Error> },
     Ports(Result<Vec<Port>, Error>),
@@ -131,10 +133,17 @@ impl Task {
                 // The site has no A-Z: those lists are the popular pages,
                 // each page sorted by name.
                 let fetch_sort = if sort == Sort::Az { Sort::Popular } else { sort };
+                let part = |lane, items| Done::ListPart { screen: screen.clone(), generation, lane, items };
+                // What the cache has, whatever its age, at once; the network
+                // then refreshes it, a source at a time.
+                for (lane, src) in sources.iter().enumerate() {
+                    if let Some(items) = itch.cached_page(src, fetch_sort, free_only, page) {
+                        emit(part(lane, items));
+                    }
+                }
                 let mut error = None;
                 let mut full = Vec::new();
-                let mut pages = Vec::new();
-                for src in &sources {
+                for (lane, src) in sources.iter().enumerate() {
                     if !live.is_live(&screen, generation) {
                         return;
                     }
@@ -143,7 +152,7 @@ impl Task {
                             if f.value.len() >= FULL_PAGE {
                                 full.push(src.clone());
                             }
-                            pages.push(f.value);
+                            emit(part(lane, f.value));
                         }
                         Err(e) => {
                             error = Some(e);
@@ -151,7 +160,6 @@ impl Task {
                         }
                     }
                 }
-                emit(Done::ListPart { screen: screen.clone(), generation, items: catalog::interleave(pages, sort) });
                 emit(Done::ListEnd { screen, generation, full, error });
             }
             Task::Search { generation, sources, free_only, query } => {
@@ -179,7 +187,12 @@ impl Task {
                     };
                     pages.push(page.into_iter().filter(|i| catalog::matches(&query, &i.feed.title, &i.feed.summary)).collect());
                 }
-                emit(Done::ListPart { screen: "search".into(), generation, items: catalog::interleave(pages, Sort::Popular) });
+                emit(Done::ListPart {
+                    screen: "search".into(),
+                    generation,
+                    lane: 0,
+                    items: catalog::interleave(pages, Sort::Popular),
+                });
                 emit(Done::ListEnd { screen: "search".into(), generation, full: Vec::new(), error });
             }
             Task::Ports => emit(Done::Ports(itch.ports().map(|f| f.value))),

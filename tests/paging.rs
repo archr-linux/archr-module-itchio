@@ -190,3 +190,118 @@ fn no_nsfw_feeds_while_adult_content_is_off() {
     assert_eq!(h.last("screen.confirm")["params"]["id"], "adult");
     assert!(h.net.urls().iter().all(|u| !u.contains("nsfw")));
 }
+
+fn feed_items(fixture: &str, system: &str) -> Vec<archr_itchio::catalog::Item> {
+    let xml = String::from_utf8(common::fixture_bytes(fixture)).unwrap();
+    archr_itchio::feed::parse(&xml)
+        .unwrap()
+        .into_iter()
+        .map(|feed| archr_itchio::catalog::Item { system: system.into(), feed })
+        .collect()
+}
+
+fn list_generation(task: &Task) -> u64 {
+    match task {
+        Task::List { generation, .. } => *generation,
+        other => panic!("not a list task: {other:?}"),
+    }
+}
+
+#[test]
+fn the_catalog_shows_at_once_and_fills_per_source() {
+    let mut h = held("progressive", json!({}));
+    // Before any feed answers: the screen, empty, with the busy sign.
+    let show = h.sent("screen.show")[0].clone();
+    assert_eq!(show["params"]["id"], "catalog");
+    assert_eq!(show["params"]["items"], json!([]));
+    assert_eq!(h.last("screen.busy")["params"]["text"], "@busy.list");
+    assert!(h.net.urls().iter().all(|u| !u.contains(".xml")));
+
+    let task = h.held.iter().find(|t| matches!(t, Task::List { .. })).cloned().unwrap();
+    let generation = list_generation(&task);
+    h.held.clear();
+    h.hold = false;
+    h.clear();
+    // GB answers first: its items go straight in, the busy sign stays.
+    h.app.handle_done(archr_itchio::tasks::Done::ListPart {
+        screen: "catalog".into(),
+        generation,
+        lane: 0,
+        items: feed_items("feed-gb-studio-p1.xml", "gb"),
+    });
+    h.pump();
+    assert_eq!(h.items_since_clear("catalog").len(), 36);
+    assert_eq!(h.out.last().unwrap()["method"], "screen.busy");
+    // The user looks at the first ten rows (and selects one of them).
+    h.send(call("screen.visible", json!({"screen":"catalog","from":0,"to":9})));
+    let seen: Vec<Value> = h.items_since_clear("catalog")[..10].iter().map(|i| i["id"].clone()).collect();
+    // PICO-8 answers: the rest is merged in turn, the seen rows stay put.
+    h.clear();
+    h.app.handle_done(archr_itchio::tasks::Done::ListPart {
+        screen: "catalog".into(),
+        generation,
+        lane: 5,
+        items: feed_items("feed-pico-8.xml", "pico-8"),
+    });
+    h.pump();
+    let items = h.items("catalog");
+    assert_eq!(items.len(), 72);
+    let now: Vec<Value> = items[..10].iter().map(|i| i["id"].clone()).collect();
+    assert_eq!(now, seen, "the selected row keeps its game");
+    let after: Vec<&str> = items[10..14].iter().map(|i| &i["subtitle"].as_str().unwrap()[..2]).collect();
+    assert_eq!(after, ["GB", "PI", "GB", "PI"], "the unseen rest still takes turns");
+    assert_eq!(h.out.last().unwrap()["method"], "screen.busy");
+    // The end clears the sign: the last message is the closing patch.
+    h.app.handle_done(archr_itchio::tasks::Done::ListEnd { screen: "catalog".into(), generation, full: vec![], error: None });
+    h.pump();
+    let last = h.out.last().unwrap();
+    assert_eq!(last["method"], "screen.patch");
+    assert_eq!(last["params"]["footer"]["args"]["n"], 72);
+}
+
+#[test]
+fn a_chip_shows_at_once() {
+    let mut h = held("chip-now", json!({}));
+    h.held.clear();
+    h.clear();
+    h.send(call("screen.chip", json!({"screen":"catalog","chip":"pico-8"})));
+    let show = h.last("screen.show");
+    let selected = show["params"]["chips"].as_array().unwrap().iter().find(|c| c["selected"] == true).unwrap()["id"].clone();
+    assert_eq!(selected, "pico-8");
+    assert_eq!(show["params"]["items"], json!([]));
+    assert_eq!(h.last("screen.busy")["params"]["text"], "@busy.list");
+    assert!(h.net.urls().iter().all(|u| !u.contains(".xml")), "shown before any request");
+}
+
+#[test]
+fn cached_pages_come_before_the_network() {
+    // First opening fills the cache.
+    let h = Harness::new("cache-first", Fake::site(), json!({}));
+    let home = h.home.clone();
+    let mut h = Harness::at(home.clone(), Fake::site(), json!({}));
+    h.initialize(json!({}));
+    // Make it stale: the next opening must ask the network again.
+    let lists = home.join(format!("cache/v{}/lists", archr_itchio::cache::FORMAT));
+    for e in std::fs::read_dir(&lists).unwrap().flatten() {
+        let f = std::fs::File::options().write(true).open(e.path()).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600)).unwrap();
+    }
+    let mut h = Harness::at(home, Fake::site(), json!({}));
+    h.hold = true;
+    h.initialize(json!({}));
+    let task = h.held.iter().find(|t| matches!(t, Task::List { .. })).cloned().unwrap();
+    let live = h.app.live();
+    let net = h.net.clone();
+    let mut events = Vec::new();
+    task.run(&h.itch, &std::sync::atomic::AtomicBool::new(false), &live, &mut |d| {
+        let kind = match d {
+            archr_itchio::tasks::Done::ListPart { .. } => "part",
+            archr_itchio::tasks::Done::ListEnd { .. } => "end",
+            _ => "other",
+        };
+        events.push((kind, net.urls().len()));
+    });
+    assert_eq!(events[0], ("part", 0), "the cached page is out before any request");
+    assert!(events.iter().any(|(k, n)| *k == "part" && *n > 0), "then the refreshed pages");
+    assert_eq!(events.last().unwrap().0, "end");
+}

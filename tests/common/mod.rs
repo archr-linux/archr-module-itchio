@@ -250,6 +250,21 @@ impl Harness {
         items
     }
 
+    /// Items appended to `screen` since the last `clear` (when no show
+    /// came after it).
+    pub fn items_since_clear(&self, screen: &str) -> Vec<Value> {
+        if self.out.iter().any(|m| m["method"] == "screen.show" && m["params"]["id"] == screen) {
+            return self.items(screen);
+        }
+        self.out
+            .iter()
+            .filter(|m| m["method"] == "screen.patch" && m["params"]["screen"] == screen)
+            .filter_map(|m| m["params"]["append"].as_array())
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
     pub fn clear(&mut self) {
         self.out.clear();
     }

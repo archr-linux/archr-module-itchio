@@ -24,6 +24,12 @@ launcher, com o tema do usuário. Especificação:
   das páginas carregadas, porque o itch.io não ordena por nome); a página
   seguinte só quando o usuário chega perto do fim (`screen.more`), e só das
   listas cuja última página veio cheia.
+- A tela aparece na hora (ao abrir e ao trocar de chip), vazia com
+  "Carregando jogos…" ou com o que o cache tiver, e se enche lista a lista
+  conforme cada página chega; o sinal de carregando some quando a última
+  chega. Quando uma lista nova entra no meio da ordem, o que o usuário já
+  viu fica no lugar (o jogo selecionado não muda) e só o resto é
+  reordenado.
 - **Capas** só das linhas à vista: o launcher manda `screen.visible {from,
   to}` e o módulo busca as capas de `from - 8` a `to + 16`, as visíveis
   primeiro; quando a janela muda, as buscas da janela antiga param. Capas já
