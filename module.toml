@@ -1,0 +1,122 @@
+id = "itchio"
+version = "0.1.0"
+api_version = 4
+name = { en = "Itch.io", pt_BR = "Itch.io", es = "Itch.io", ru = "Itch.io" }
+description = { en = "Browse and download free homebrew games from itch.io for Game Boy, GBC, GBA, NES, Mega Drive and PICO-8, plus itch.io games ready to run through PortMaster. Unofficial; not affiliated with itch.io.", pt_BR = "Navegue e baixe jogos homebrew grátis do itch.io para Game Boy, GBC, GBA, NES, Mega Drive e PICO-8, e jogos do itch.io prontos para rodar pelo PortMaster. Não oficial; sem vínculo com o itch.io.", es = "Explora y descarga juegos homebrew gratuitos de itch.io para Game Boy, GBC, GBA, NES, Mega Drive y PICO-8, y juegos de itch.io listos para jugar con PortMaster. No oficial; sin relación con itch.io.", ru = "Каталог и загрузка бесплатных homebrew-игр с itch.io для Game Boy, GBC, GBA, NES, Mega Drive и PICO-8, а также игр с itch.io, готовых к запуску через PortMaster. Неофициально; не связано с itch.io." }
+author = "ArchR <contato@archr.dev>"
+license = "MIT"
+homepage = "https://github.com/archr-linux/archr-module-itchio"
+icon = "store"
+
+[run]
+runtime = "native"
+entry = "bin/itchio"
+mode = "daemon"
+
+# One item in the carousel; the screens are drawn by the launcher.
+[app]
+label = "@app.name"
+subtitle = "@app.subtitle"
+icon = "store"
+home = "catalog"
+
+# Network for itch.io and PortMaster's catalog; installs only games it
+# downloaded itself (ROMs through rom.install, ports through port.install);
+# "Play" after installing.
+[permissions]
+net = true
+install = ["gb", "gbc", "gba", "nes", "megadrive", "pico-8", "ports"]
+launch = true
+
+[[settings.pages]]
+id = "main"
+title = "@app.name"
+hint = "@hint.page"
+
+[[settings.pages.rows]]
+type = "toggle"
+key = "adult"
+label = "@row.adult"
+subtitle = "@row.adult_sub"
+section = "@section.content"
+default = false
+
+[[settings.pages.rows]]
+type = "toggle"
+key = "violence"
+label = "@row.violence"
+subtitle = "@row.violence_sub"
+default = true
+
+[[settings.pages.rows]]
+type = "toggle"
+key = "paid"
+label = "@row.paid"
+subtitle = "@row.paid_sub"
+default = true
+
+[[settings.pages.rows]]
+type = "text"
+id = "nota"
+value = "@note.filters"
+
+[[settings.pages.rows]]
+type = "value"
+key = "sort"
+label = "@row.sort"
+section = "@section.catalog"
+choices = ["popular", "new", "az"]
+labels = ["@sort.popular", "@sort.new", "@sort.az"]
+default = "popular"
+
+[[settings.pages.rows]]
+type = "check"
+key = "show_gb"
+label = "@sys.gb"
+section = "@section.systems"
+default = true
+
+[[settings.pages.rows]]
+type = "check"
+key = "show_gbc"
+label = "@sys.gbc"
+default = true
+
+[[settings.pages.rows]]
+type = "check"
+key = "show_gba"
+label = "@sys.gba"
+default = true
+
+[[settings.pages.rows]]
+type = "check"
+key = "show_nes"
+label = "@sys.nes"
+default = true
+
+[[settings.pages.rows]]
+type = "check"
+key = "show_megadrive"
+label = "@sys.megadrive"
+default = true
+
+[[settings.pages.rows]]
+type = "check"
+key = "show_pico8"
+label = "@sys.pico8"
+default = true
+
+[[settings.pages.rows]]
+type = "check"
+key = "show_ports"
+label = "@sys.ports"
+subtitle = "@sys.ports_sub"
+default = true
+
+[[settings.pages.rows]]
+type = "action"
+action = "clear-cache"
+label = "@row.clear_cache"
+subtitle = "@row.clear_cache_sub"
+section = "@section.storage"
+confirm = "@confirm.clear_cache"
