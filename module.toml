@@ -34,6 +34,27 @@ title = "@app.name"
 hint = "@hint.page"
 
 [[settings.pages.rows]]
+type = "text"
+id = "conta"
+label = "@row.account"
+section = "@section.account"
+value = "@account.none"
+
+[[settings.pages.rows]]
+type = "action"
+action = "logout"
+label = "@row.logout"
+confirm = "@confirm.logout"
+
+[[settings.pages.rows]]
+type = "keyboard"
+key = "api_key"
+label = "@row.api_key"
+subtitle = "@row.api_key_sub"
+max = 64
+secret = true
+
+[[settings.pages.rows]]
 type = "toggle"
 key = "adult"
 label = "@row.adult"

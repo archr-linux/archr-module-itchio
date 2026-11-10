@@ -15,6 +15,7 @@ dependencies = [
  "base64 0.22.1",
  "miniz_oxide",
  "quick-xml",
+ "ring",
  "serde",
  "serde_json",
  "ureq",

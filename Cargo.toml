@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"
+ring = "0.17"
 miniz_oxide = "0.8"
 quick-xml = "0.37"
 serde = { version = "1", features = ["derive"] }

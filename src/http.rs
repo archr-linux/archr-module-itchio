@@ -23,16 +23,36 @@ pub struct Request {
     pub range_from: Option<u64>,
     /// Ask for the first byte only, to read headers of a large file.
     pub probe: bool,
+    /// The user's itch.io API key (`Authorization: Bearer`). Sent only to
+    /// `https://api.itch.io/`, never to a page or a download server.
+    pub bearer: Option<String>,
+    /// Hand back a redirect instead of following it (a download link whose
+    /// target must not see the key).
+    pub no_redirect: bool,
 }
 
 impl Request {
     pub fn get(url: impl Into<String>) -> Self {
-        Request { method: Method::Get, url: url.into(), form: Vec::new(), range_from: None, probe: false }
+        Request {
+            method: Method::Get,
+            url: url.into(),
+            form: Vec::new(),
+            range_from: None,
+            probe: false,
+            bearer: None,
+            no_redirect: false,
+        }
+    }
+
+    /// A request to itch.io's API with the user's key.
+    pub fn api(mut self, key: &str) -> Self {
+        self.bearer = Some(key.to_string());
+        self
     }
 
     pub fn post(url: impl Into<String>, form: &[(&str, &str)]) -> Self {
         let form = form.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        Request { method: Method::Post, url: url.into(), form, range_from: None, probe: false }
+        Request { method: Method::Post, url: url.into(), form, range_from: None, probe: false, bearer: None, no_redirect: false }
     }
 }
 
@@ -78,6 +98,11 @@ impl std::fmt::Display for NetError {
             NetError::Status(s) => write!(f, "HTTP {s}"),
         }
     }
+}
+
+/// itch.io's API, the only place the user's key goes.
+pub fn is_api(url: &str) -> bool {
+    url.starts_with("https://api.itch.io/")
 }
 
 pub trait Transport: Send + Sync {
@@ -148,11 +173,18 @@ impl Net {
             (false, Some(from)) if from > 0 => Some(format!("bytes={from}-")),
             _ => None,
         };
+        let bearer = req.bearer.as_ref().filter(|_| is_api(&req.url)).map(|k| format!("Bearer {k}"));
         let result = match req.method {
             Method::Get => {
                 let mut r = self.agent.get(&req.url);
+                if req.no_redirect {
+                    r = r.config().max_redirects(0).build();
+                }
                 if let Some(c) = &cookie {
                     r = r.header("Cookie", c);
+                }
+                if let Some(b) = &bearer {
+                    r = r.header("Authorization", b);
                 }
                 if let Some(range) = &range {
                     r = r.header("Range", range);
@@ -163,6 +195,9 @@ impl Net {
                 let mut r = self.agent.post(&req.url);
                 if let Some(c) = &cookie {
                     r = r.header("Cookie", c);
+                }
+                if let Some(b) = &bearer {
+                    r = r.header("Authorization", b);
                 }
                 let form: Vec<(&str, &str)> = req.form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                 r.send_form(form)

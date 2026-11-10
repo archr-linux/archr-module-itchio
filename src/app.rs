@@ -20,7 +20,8 @@ use crate::protocol::{self, Incoming, RpcError};
 use crate::settings::{self, Content, Hidden, Settings, Sort};
 use crate::state::{Installed, Ready, State};
 use crate::systems;
-use crate::tasks::{cover_stem, Done, Live, Task, UpdateCheck};
+use crate::account::{Account, Owned, Pkce};
+use crate::tasks::{cover_stem, Done, LoginFail, Live, Task, UpdateCheck};
 
 /// The spec's page size for `screen.show` and each `append`.
 const CHUNK: usize = 50;
@@ -126,6 +127,15 @@ pub struct App {
     waiting: HashSet<String>,
     /// The list a game's page was opened from.
     under: &'static str,
+    /// The user's itch.io account, for the games they bought.
+    account: Option<Account>,
+    /// What they own, by game id (`author/slug`), once read.
+    owned: Option<HashMap<String, Owned>>,
+    owned_loading: bool,
+    /// A QR code login waiting for the phone: set it to stop it.
+    login: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The device's name, for itch.io's list of signed-in devices.
+    device: String,
     /// Installed games already compared with their pages this session.
     checked: HashSet<String>,
 }
@@ -164,6 +174,11 @@ impl App {
             window: 0,
             waiting: HashSet::new(),
             under: "catalog",
+            account: None,
+            owned: None,
+            owned_loading: false,
+            login: None,
+            device: String::new(),
             checked: HashSet::new(),
         }
     }
@@ -215,6 +230,10 @@ impl App {
                 }
                 self.qr = has_capability(params.get("capabilities"), "screen.qr");
                 self.replace = has_capability(params.get("capabilities"), "rom.install.replace");
+                self.device = params.get("device").and_then(Value::as_str).unwrap_or("").chars().take(40).collect();
+                self.account = Account::load(&self.home());
+                let typed = params.get("settings").and_then(|v| v.get(KEY_SETTING)).cloned().unwrap_or(Value::Null);
+                self.typed_key(&typed);
                 if let Some(id) = &id {
                     self.out.push(protocol::reply(id, json!({"ready": true})));
                 }
@@ -230,7 +249,11 @@ impl App {
                 let data = params.get("data").cloned().unwrap_or(Value::Null);
                 if params.get("name").and_then(Value::as_str) == Some("settings.changed") {
                     let key = data.get("key").and_then(Value::as_str).unwrap_or("").to_string();
-                    self.setting_changed(&key, data.get("value").unwrap_or(&Value::Null));
+                    if key == KEY_SETTING {
+                        self.typed_key(data.get("value").unwrap_or(&Value::Null));
+                    } else {
+                        self.setting_changed(&key, data.get("value").unwrap_or(&Value::Null));
+                    }
                 }
                 Some(json!({}))
             }
@@ -245,12 +268,16 @@ impl App {
             }
             "screen.select" => {
                 self.under = if s("screen") == "search" { "search" } else { "catalog" };
-                self.open_detail(&s("item"));
+                if s("item") == LOGIN_ITEM {
+                    self.start_login();
+                } else {
+                    self.open_detail(&s("item"));
+                }
                 Some(json!({}))
             }
             "screen.chip" => {
                 let chip = s("chip");
-                if chip != self.chip && (chip == "all" || self.settings.shows(&chip)) {
+                if chip != self.chip && (chip == "all" || self.settings.shows(&chip) || chip == "owned" && self.owned_chip()) {
                     self.chip = chip;
                     self.reload();
                 }
@@ -284,6 +311,15 @@ impl App {
             }
             "screen.search" => {
                 self.search(&s("text"));
+                Some(json!({}))
+            }
+            "screen.dismissed" => {
+                if s("id") == "login" {
+                    if let Some(stop) = self.login.take() {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        log!("login: closed by the user");
+                    }
+                }
                 Some(json!({}))
             }
             "screen.answer" => {
@@ -331,6 +367,8 @@ impl App {
         self.ask("rom.list", json!({}), Pending::RomList);
         self.ask("port.list", json!({}), Pending::PortList);
         self.summary();
+        self.account_row();
+        self.load_owned();
         self.reload();
         if self.settings.adult && !self.state.adult_confirmed {
             self.ask_adult();
@@ -364,7 +402,7 @@ impl App {
         if key == "sort" {
             self.sort = self.settings.sort;
         }
-        if self.chip != "all" && !self.settings.shows(&self.chip) {
+        if self.chip != "all" && !self.settings.shows(&self.chip) && !(self.chip == "owned" && self.owned_chip()) {
             self.chip = "all".into();
         }
         if changed {
@@ -405,6 +443,12 @@ impl App {
                 self.toast(json!(if ok { "@toast.cache_cleared" } else { "@error.other" }), if ok { "good" } else { "bad" });
             }
             ("download", Some(id)) => self.download(&id),
+            ("logout", _) => {
+                if self.account.is_some() {
+                    self.sign_out();
+                    self.toast(json!("@toast.signed_out"), "info");
+                }
+            }
             ("install", Some(id)) => self.install(&id),
             ("delete-download", Some(id)) => self.delete_download(&id),
             ("play", Some(id)) => self.play(&id),
@@ -412,7 +456,7 @@ impl App {
             ("remove", Some(id)) => self.remove(&id),
             ("show-qr", Some(id)) if self.qr => {
                 if let Some(item) = self.find(&id).cloned() {
-                    let paid = self.details.get(&id).is_some_and(|d| !d.game.price.downloadable());
+                    let paid = !self.owns(&id) && self.details.get(&id).is_some_and(|d| !d.game.price.downloadable());
                     let text = if paid { "@qr.buy_text" } else { "@qr.text" };
                     self.send("screen.qr", json!({"id": "page", "title": item.feed.title, "value": item.feed.url, "text": text}));
                 }
@@ -664,6 +708,42 @@ impl App {
                     self.patch_button(&id);
                 }
             }
+            Done::LoginCode(started) => {
+                if self.login.is_some() {
+                    log!("login: code {} shown", started.user_code);
+                    self.send("screen.busy", json!({"text": null}));
+                    self.send(
+                        "screen.qr",
+                        json!({"id": "login", "title": "@login.title", "value": started.url, "text": "@login.text", "code": started.user_code}),
+                    );
+                }
+            }
+            Done::LoginEnd(end) => self.login_end(end),
+            Done::Owned(result) => {
+                self.owned_loading = false;
+                match result {
+                    Ok(games) => {
+                        log!("owned: {} games", games.len());
+                        let map = games.into_iter().filter_map(|g| Some((crate::feed::game_id(&g.url)?, g))).collect();
+                        self.owned = Some(map);
+                        if self.chip == "owned" {
+                            self.fill_owned();
+                        }
+                    }
+                    Err(Error::SignedOut) => {
+                        self.sign_out();
+                        self.toast(json!("@error.signed_out"), "bad");
+                    }
+                    Err(e) => {
+                        log!("owned: {e}");
+                        if self.chip == "owned" {
+                            if let Some(generation) = self.lists.get("catalog").map(|l| l.generation) {
+                                self.handle_done(Done::ListEnd { screen: "catalog".into(), generation, full: Vec::new(), error: Some(e) });
+                            }
+                        }
+                    }
+                }
+            }
             Done::Update { id, newer } => {
                 let changed = match newer {
                     Some(true) => self.state.updates.insert(id.clone()),
@@ -702,6 +782,8 @@ impl App {
             Error::NoFile => "@error.no_file",
             Error::TooLarge => "@error.too_large",
             Error::Cancelled => return,
+            Error::SignedOut => "@error.signed_out",
+            Error::NotApproved => "@login.unavailable",
             Error::Parse(_) | Error::Other(_) => fallback,
         };
         if let Error::Parse(d) | Error::Other(d) = e {
@@ -724,6 +806,14 @@ impl App {
 
     fn load(&mut self, screen: &'static str, page: u32) {
         let generation = self.lists[screen].generation;
+        if self.chip == "owned" {
+            if self.account.is_none() || self.owned.is_some() {
+                self.fill_owned();
+            } else {
+                self.load_owned();
+            }
+            return;
+        }
         if self.chip == "ports" {
             match self.ports {
                 Some(_) => self.fill_ports(generation),
@@ -921,6 +1011,9 @@ impl App {
         if key == "catalog" {
             screen["title"] = json!("@title.catalog");
             let mut chips = vec![json!({"id": "all", "label": "@chip.all", "selected": self.chip == "all"})];
+            if self.owned_chip() {
+                chips.push(json!({"id": "owned", "label": "@chip.owned", "selected": self.chip == "owned"}));
+            }
             for c in self.settings.chips() {
                 chips.push(json!({"id": c, "label": chip_label(c), "selected": self.chip == c}));
             }
@@ -955,7 +1048,9 @@ impl App {
         Content {
             adult: detail.as_ref().map(GameDetail::is_adult),
             violent: detail.as_ref().map(GameDetail::violent),
-            paid: port_paid.or(Some(item.feed.price_cents > 0 || detail.is_some_and(|d| !d.price.downloadable()))),
+            paid: port_paid.or(Some(
+                !self.owns(&item.feed.id) && (item.feed.price_cents > 0 || detail.is_some_and(|d| !d.price.downloadable())),
+            )),
         }
     }
 
@@ -966,6 +1061,9 @@ impl App {
     }
 
     fn item_json(&self, item: &Item) -> Value {
+        if item.feed.id == LOGIN_ITEM {
+            return json!({"id": LOGIN_ITEM, "title": "@login.item", "subtitle": "@login.item_sub", "badge": "@login.badge", "tone": "info"});
+        }
         let (badge, tone) = self.badge(item);
         let label = chip_label(&item.system);
         let subtitle = if item.feed.summary.is_empty() { label.to_string() } else { format!("{label} · {}", item.feed.summary) };
@@ -992,6 +1090,9 @@ impl App {
         }
         if self.state.ready.contains_key(id) {
             return (json!("@badge.ready"), "info");
+        }
+        if self.owns(id) {
+            return (json!("@badge.owned"), "info");
         }
         if let Some(port) = self.port(id) {
             return match port.availability.as_str() {
@@ -1122,7 +1223,7 @@ impl App {
             if let Some(g) = &game.genre {
                 facts.push(fact("@fact.genre", json!(g), None));
             }
-            if !game.price.downloadable() && !self.qr {
+            if !game.price.downloadable() && !self.owns(id) && !self.qr {
                 // Bought on the site; the address, where the launcher draws no QR code.
                 let address = item.feed.url.trim_start_matches("https://").to_string();
                 facts.push(fact("@fact.buy", json!(address), Some("info")));
@@ -1165,7 +1266,7 @@ impl App {
                 // A newer file: fetched first, then put in the old one's place.
                 if g.port.is_none() && self.state.ready.contains_key(id) {
                     buttons.push(button("@install_update", "download", "install"));
-                } else if self.updatable(id) && game.price.downloadable() {
+                } else if self.updatable(id) && (game.price.downloadable() || self.owns(id)) {
                     let label = if self.state.partial.contains(id) { "@resume_download" } else { "@update" };
                     buttons.push(button(label, "download", "download"));
                 }
@@ -1181,16 +1282,18 @@ impl App {
                 buttons.push(json!({"id": "delete", "label": "@delete_download", "icon": "trash-2",
                                     "action": "delete-download", "key": "x"}));
             }
-            (None, None) if self.state.partial.contains(id) && game.price.downloadable() => {
+            (None, None) if self.state.partial.contains(id) && (game.price.downloadable() || self.owns(id)) => {
                 buttons.push(button("@resume_download", "download", "download"))
             }
-            (None, None) if game.price.downloadable() => buttons.push(button("@download", "download", "download")),
+            (None, None) if game.price.downloadable() || self.owns(id) => {
+                buttons.push(button("@download", "download", "download"))
+            }
             (None, None) => {}
         }
         // Three buttons at most: a fourth squeezes them all. The page on
         // the phone gives way to an update, and comes back after it.
         if buttons.len() < MAX_BUTTONS {
-            buttons.extend(self.qr_button(!game.price.downloadable()));
+            buttons.extend(self.qr_button(!game.price.downloadable() && !self.owns(id)));
         }
         buttons
     }
@@ -1199,6 +1302,168 @@ impl App {
     fn qr_button(&self, paid: bool) -> Option<Value> {
         let label = if paid { "@qr.buy" } else { "@qr.page" };
         self.qr.then(|| json!({"id": "page", "label": label, "icon": "qr-code", "action": "show-qr"}))
+    }
+
+    // ---- account ------------------------------------------------------------
+
+    /// The user owns this game (a key from their account).
+    fn owns(&self, id: &str) -> bool {
+        self.owned.as_ref().is_some_and(|o| o.contains_key(id))
+    }
+
+    /// The key and the game, for a download through the API.
+    fn owned_key(&self, id: &str) -> Option<(String, Owned)> {
+        let account = self.account.as_ref()?;
+        Some((account.key.clone(), self.owned.as_ref()?.get(id)?.clone()))
+    }
+
+    /// "Bought" is offered when the launcher can draw the login's QR code,
+    /// or a key is already there.
+    fn owned_chip(&self) -> bool {
+        self.qr || self.account.is_some()
+    }
+
+    fn load_owned(&mut self) {
+        if let (Some(account), false) = (&self.account, self.owned_loading) {
+            self.owned_loading = true;
+            self.tasks.push(Task::Owned { key: account.key.clone() });
+        }
+    }
+
+    /// The "Bought" list: the user's games, or the item that signs in.
+    fn fill_owned(&mut self) {
+        let Some(generation) = self.lists.get("catalog").map(|l| l.generation) else { return };
+        let items: Vec<Item> = match (&self.account, &self.owned) {
+            (None, _) => vec![Item {
+                system: String::new(),
+                feed: crate::feed::FeedItem {
+                    id: LOGIN_ITEM.into(),
+                    url: String::new(),
+                    title: String::new(),
+                    summary: String::new(),
+                    image: None,
+                    price_cents: 0,
+                    currency: String::new(),
+                    published: String::new(),
+                },
+            }],
+            (Some(_), Some(owned)) => owned
+                .iter()
+                .map(|(id, g)| Item {
+                    system: String::new(),
+                    feed: crate::feed::FeedItem {
+                        id: id.clone(),
+                        url: g.url.clone(),
+                        title: g.title.clone(),
+                        summary: g.author.clone(),
+                        image: g.cover.clone(),
+                        price_cents: 0,
+                        currency: String::new(),
+                        published: String::new(),
+                    },
+                })
+                .collect(),
+            (Some(_), None) => return,
+        };
+        self.list_part("catalog", generation, 0, items);
+        self.handle_done(Done::ListEnd { screen: "catalog".into(), generation, full: Vec::new(), error: None });
+    }
+
+    fn start_login(&mut self) {
+        if self.login.is_some() || !self.qr {
+            return;
+        }
+        let pkce = match Pkce::new() {
+            Ok(p) => p,
+            Err(e) => {
+                log!("login: {e}");
+                return self.toast(json!("@error.other"), "bad");
+            }
+        };
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.login = Some(stop.clone());
+        log!("login: asking itch.io for a code");
+        self.send("screen.busy", json!({"text": "@login.starting"}));
+        let device = if self.device.is_empty() { "ArchR".to_string() } else { format!("ArchR {}", self.device) };
+        self.tasks.push(Task::Login { pkce, stop, device });
+    }
+
+    fn login_end(&mut self, end: Result<Account, LoginFail>) {
+        let by_phone = self.login.take().is_some();
+        if by_phone {
+            self.send("screen.busy", json!({"text": null}));
+            self.send("screen.qr", json!({"id": "login", "value": null}));
+        }
+        match end {
+            Ok(account) => {
+                log!("login: signed in as {}", account.name);
+                if let Err(e) = account.save(&self.home()) {
+                    log!("login: cannot keep the key: {e}");
+                }
+                let name = account.name.clone();
+                self.account = Some(account);
+                self.owned = None;
+                self.account_row();
+                self.toast(protocol::text("@login.ok", json!({"name": name})), "good");
+                self.load_owned();
+                if self.chip == "owned" {
+                    self.reload();
+                } else if let Some(key) = self.lists.get("catalog").map(|_| "catalog") {
+                    self.show_list(key);
+                }
+            }
+            Err(LoginFail::Stopped) => {}
+            Err(fail) => {
+                log!("login: {fail:?}");
+                let text = match fail {
+                    LoginFail::Denied => "@login.denied",
+                    LoginFail::Expired => "@login.expired",
+                    LoginFail::Error(Error::NotApproved) => "@login.unavailable",
+                    LoginFail::Error(Error::SignedOut) => "@login.bad_key",
+                    LoginFail::Error(Error::Offline) => "@error.offline",
+                    _ => "@login.failed",
+                };
+                self.toast(json!(text), "bad");
+            }
+        }
+    }
+
+    fn sign_out(&mut self) {
+        log!("account: signed out");
+        Account::remove(&self.home());
+        self.account = None;
+        self.owned = None;
+        self.account_row();
+        if self.chip == "owned" {
+            self.reload();
+        }
+    }
+
+    /// The key row of the settings: a new key is checked with itch.io and
+    /// kept; emptied, a typed key goes.
+    fn typed_key(&mut self, value: &Value) {
+        let key = value.as_str().unwrap_or("").trim().to_string();
+        match &self.account {
+            _ if key.is_empty() => {
+                if self.account.as_ref().is_some_and(|a| a.typed) {
+                    self.sign_out();
+                }
+            }
+            Some(a) if a.key == key => {}
+            _ if key.len() > 64 || !key.chars().all(|c| c.is_ascii_alphanumeric()) => {
+                self.toast(json!("@login.bad_key"), "bad");
+            }
+            _ => self.tasks.push(Task::CheckKey { key }),
+        }
+    }
+
+    /// The account line of the settings page.
+    fn account_row(&mut self) {
+        let value = match &self.account {
+            Some(a) => protocol::text("@account.signed_in", json!({"name": a.name})),
+            None => json!("@account.none"),
+        };
+        self.send("ui.update", json!({"target": "row:conta", "value": value}));
     }
 
     /// An installed ROM (not a port) whose page offers a newer file.
@@ -1275,7 +1540,7 @@ impl App {
             return;
         }
         let Some(d) = self.details.get(id) else { return };
-        if !d.game.price.downloadable() {
+        if !d.game.price.downloadable() && !self.owns(id) {
             self.fail(id, json!("@error.not_free"));
             return;
         }
@@ -1288,6 +1553,7 @@ impl App {
             csrf: d.game.csrf.clone(),
             listed: item.system.clone(),
             enabled,
+            owned: self.owned_key(id),
         });
         self.last_error.remove(id);
         self.state.partial.insert(id.to_string());
@@ -1323,6 +1589,8 @@ impl App {
                     Error::NoFile => json!("@error.no_file"),
                     Error::TooLarge => json!("@error.too_large"),
                     Error::Cancelled => json!("@error.download_stopped"),
+                    Error::SignedOut => json!("@error.signed_out"),
+                    Error::NotApproved => json!("@login.unavailable"),
                     Error::Parse(d) | Error::Other(d) => protocol::text("@error.download", json!({"detail": d})),
                 };
                 self.fail(id, text);
@@ -1517,6 +1785,11 @@ fn list_of(v: &Value, field: &str, key: &str) -> Vec<String> {
         .filter_map(|e| e.as_str().or_else(|| e.get(key).and_then(Value::as_str)).map(str::to_string))
         .collect()
 }
+
+/// The list item that starts the QR code login.
+const LOGIN_ITEM: &str = "account:login";
+/// The settings row with an API key typed by hand (a secret row).
+const KEY_SETTING: &str = "api_key";
 
 /// Buttons on a game's page that still read well side by side.
 const MAX_BUTTONS: usize = 3;

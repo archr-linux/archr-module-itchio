@@ -53,7 +53,7 @@ fn initialize_shows_the_catalog() {
     assert!(h.home.join(path).exists());
     // Adult content is off by default: no nsfw feed was asked for.
     assert!(h.net.urls().iter().all(|u| !u.contains("nsfw")));
-    assert_eq!(h.last("ui.update")["params"]["target"], "app:summary");
+    assert!(h.sent("ui.update").iter().any(|u| u["params"]["target"] == "app:summary"));
 }
 
 #[test]
@@ -640,4 +640,123 @@ fn a_port_whose_itch_page_cannot_be_read() {
     assert!(detail["params"]["facts"].as_array().unwrap().iter().any(|f| f["title"] == "@fact.porter"));
     assert_eq!(detail["params"]["buttons"][0]["action"], "install");
     assert_eq!(detail["params"]["buttons"][0]["label"], "@install");
+}
+
+// ---- the itch.io account ----------------------------------------------------
+
+const QR: &str = "screen.qr";
+
+fn with_qr(name: &str) -> Harness {
+    let mut h = Harness::new(name, Fake::site(), json!({}));
+    h.initialize_with(json!({}), json!(["screen.qr", "rom.install.replace"]));
+    h
+}
+
+/// itch.io's answers for a login that the phone approves, and one bought game.
+fn account_routes(net: &Fake) {
+    use archr_itchio::http::Method;
+    net.route(Method::Post, "https://api.itch.io/oauth/device/poll", r#"{"status":"approved","code":"CODE1"}"#);
+    net.route(Method::Post, "https://api.itch.io/oauth/device", r#"{"device_code":"DEV1","user_code":"KX7T-4MPB","verification_uri":"https://itch.io/user/oauth/device","verification_uri_complete":"https://itch.io/user/oauth/device?code=abc","expires_in":600,"interval":1}"#);
+    net.route(Method::Post, "https://api.itch.io/oauth/token", r#"{"access_token":"KEY1","token_type":"bearer"}"#);
+    net.route(Method::Get, "https://api.itch.io/profile/owned-keys?page=1&", r#"{"page":1,"owned_keys":[{"id":555,"game_id":777,"game":{"id":777,"title":"Glory Hunters","url":"https://2think.itch.io/glory-hunters","cover_url":"https://img.itch.zone/g.png","user":{"username":"2think","display_name":"2think"}}}]}"#);
+    net.route(Method::Get, "https://api.itch.io/profile/owned-keys?page=2&", r#"{"page":2,"owned_keys":{}}"#);
+    net.route(Method::Get, "https://api.itch.io/profile", r#"{"user":{"username":"douglas","display_name":"Douglas"}}"#);
+    net.route(Method::Get, "https://api.itch.io/games/777/uploads?download_key_id=555", r#"{"uploads":[{"id":42,"filename":"glory.gb","size":13}]}"#);
+    net.route(Method::Post, "https://api.itch.io/games/777/download-sessions", r#"{"uuid":"u-1"}"#);
+    net.routes.lock().unwrap().insert(0, common::Route {
+        method: Method::Get,
+        prefix: "https://api.itch.io/uploads/42/download?download_key_id=555&uuid=u-1".into(),
+        status: 302,
+        headers: vec![("Location".into(), "https://itchio-mirror.example/glory".into())],
+        body: Vec::new(),
+        ranged: false,
+    });
+}
+
+#[test]
+fn bought_offers_signing_in_and_says_when_itch_io_has_not_opened_it() {
+    let mut h = with_qr("login-closed");
+    h.send(call("screen.chip", json!({"screen":"catalog","chip":"owned"})));
+    let items = h.items("catalog");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "account:login");
+    assert_eq!(items[0]["title"], "@login.item");
+    // No route: itch.io answers 404, as for an application not approved.
+    h.send(call("screen.select", json!({"screen":"catalog","item":"account:login"})));
+    assert!(h.sent(QR).iter().all(|q| q["params"]["value"].is_null()), "no code to scan");
+    assert_eq!(h.last("screen.toast")["params"]["text"], "@login.unavailable");
+    assert!(!h.home.join("account.json").exists());
+    // Without screen.qr in the launcher there is no Bought tab at all.
+    let h = started("login-noqr", json!({}));
+    let chips = h.sent("screen.show")[0]["params"]["chips"].clone();
+    assert!(chips.as_array().unwrap().iter().all(|c| c["id"] != "owned"));
+}
+
+#[test]
+fn signing_in_with_the_phone_lists_and_downloads_the_games_bought() {
+    let mut h = with_qr("login-ok");
+    account_routes(&h.net);
+    h.send(call("screen.chip", json!({"screen":"catalog","chip":"owned"})));
+    h.send(call("screen.select", json!({"screen":"catalog","item":"account:login"})));
+    let shown = h.sent(QR).into_iter().find(|q| q["params"]["code"] == "KX7T-4MPB").unwrap().clone();
+    assert_eq!(shown["params"]["id"], "login");
+    assert_eq!(shown["params"]["value"], "https://itch.io/user/oauth/device?code=abc");
+    assert!(h.last(QR)["params"]["value"].is_null(), "the code goes once signed in");
+    assert_eq!(h.last("screen.toast")["params"]["text"]["key"], "@login.ok");
+    // PKCE: the verifier sent at the end hashes to the challenge sent first.
+    let log = h.net.log.lock().unwrap().clone();
+    let form = |url: &str, k: &str| {
+        log.iter().find(|r| r.url == url).and_then(|r| r.form.iter().find(|(f, _)| f == k).map(|(_, v)| v.clone())).unwrap()
+    };
+    let challenge = form("https://api.itch.io/oauth/device", "code_challenge");
+    let verifier = form("https://api.itch.io/oauth/token", "code_verifier");
+    assert_eq!(archr_itchio::account::Pkce::from_verifier(verifier).challenge, challenge);
+    assert_eq!(form("https://api.itch.io/oauth/token", "redirect_uri"), "urn:itchio:poll");
+    // Kept for the module alone.
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(h.home.join("account.json")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let items = h.items("catalog");
+    let glory = items.iter().find(|i| i["id"] == "2think/glory-hunters").expect("the game bought");
+    assert_eq!(glory["badge"], "@badge.owned");
+    // A paid game, bought: it downloads, through the API.
+    h.send(call("screen.select", json!({"screen":"catalog","item":"2think/glory-hunters"})));
+    let detail = h.last("screen.show")["params"].clone();
+    assert_eq!(detail["buttons"][0]["action"], "download");
+    h.send(request(5, "action.invoke", json!({"action":"download","context":{"item":"2think/glory-hunters"}})));
+    assert!(h.home.join("downloads/glory.gb").exists());
+    assert_eq!(h.last("screen.show")["params"]["buttons"][0]["action"], "install");
+    // The key only ever went to the API, never to a page or the file server.
+    let log = h.net.log.lock().unwrap().clone();
+    assert!(log.iter().all(|r| r.bearer.is_none() || r.url.starts_with("https://api.itch.io/")));
+    assert!(log.iter().any(|r| r.url.starts_with("https://itchio-mirror.") && r.bearer.is_none()));
+    // Signing out forgets the key.
+    h.send(request(6, "action.invoke", json!({"action":"logout","context":{}})));
+    assert!(!h.home.join("account.json").exists());
+    assert_eq!(h.items("catalog")[0]["id"], "account:login");
+}
+
+#[test]
+fn a_key_typed_in_the_settings_signs_in_and_leaves_when_emptied() {
+    let mut h = with_qr("login-key");
+    account_routes(&h.net);
+    h.send(call("event", json!({"name":"settings.changed","data":{"key":"api_key","value":"KEY9"}})));
+    let account: Value = serde_json::from_str(&std::fs::read_to_string(h.home.join("account.json")).unwrap()).unwrap();
+    assert_eq!((account["key"].as_str(), account["typed"].as_bool()), (Some("KEY9"), Some(true)));
+    assert!(h.sent("ui.update").iter().any(|u| u["params"]["target"] == "row:conta" && u["params"]["value"]["key"] == "@account.signed_in"));
+    h.send(call("event", json!({"name":"settings.changed","data":{"key":"api_key","value":""}})));
+    assert!(!h.home.join("account.json").exists());
+    // A key itch.io refuses.
+    h.net.routes.lock().unwrap().retain(|r| !r.prefix.ends_with("/profile"));
+    h.net.routes.lock().unwrap().insert(0, common::Route {
+        method: archr_itchio::http::Method::Get,
+        prefix: "https://api.itch.io/profile".into(),
+        status: 401,
+        headers: Vec::new(),
+        body: Vec::new(),
+        ranged: false,
+    });
+    h.send(call("event", json!({"name":"settings.changed","data":{"key":"api_key","value":"WRONG"}})));
+    assert_eq!(h.last("screen.toast")["params"]["text"], "@login.bad_key");
+    assert!(!h.home.join("account.json").exists());
 }

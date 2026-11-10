@@ -17,6 +17,7 @@ use crate::catalog::{self, Item, Source};
 use crate::download::{self, Candidate, DownloadPage, MAX_FILE};
 use crate::feed;
 use crate::game::{self, GameDetail};
+use crate::account::{self, Account, Owned, Pkce, Poll, Started};
 use crate::http::{NetError, Request, Transport};
 use crate::ports::{self, Port};
 use crate::settings::Sort;
@@ -38,6 +39,10 @@ pub enum Error {
     NoFile,
     TooLarge,
     Cancelled,
+    /// The API refused the user's key (revoked, or a wrong one typed).
+    SignedOut,
+    /// itch.io has not approved ArchR's application for QR code login yet.
+    NotApproved,
     Other(String),
 }
 
@@ -51,6 +56,8 @@ impl std::fmt::Display for Error {
             Error::NoFile => f.write_str("no file for an enabled system"),
             Error::TooLarge => f.write_str("file too large"),
             Error::Cancelled => f.write_str("cancelled"),
+            Error::SignedOut => f.write_str("the itch.io key no longer works"),
+            Error::NotApproved => f.write_str("QR code login not approved for this application"),
             Error::Other(d) => f.write_str(d),
         }
     }
@@ -263,36 +270,9 @@ impl Itch {
             let form = [("csrf_token", page.csrf.as_str()), ("download_key_id", &key_id.to_string())];
             let answer = self.text(Request::post(format!("{game_url}/file/{}", upload.id), &form), MAX_PAGE)?;
             let cdn = download::json_url(&answer).map_err(Error::Parse)?;
-            let (name, system) = match candidate {
-                Candidate::Rom(u, system) => (u.name, Some(system)),
-                Candidate::Maybe(_) => {
-                    let Some(name) = self.real_name(&cdn)? else { continue };
-                    let system = systems::system_for_file(&name, listed).filter(|s| enabled(s.id));
-                    if system.is_none() && !name.to_ascii_lowercase().ends_with(".zip") {
-                        continue;
-                    }
-                    (name, system)
-                }
-            };
-            let part = downloads.join(format!(".{}.part", upload.id));
-            crate::log!("download {game_url}: upload {} ({})", upload.id, upload.name);
-            let etag = self.fetch(&cdn, &part, cancel, progress)?;
-            let _ = fs::remove_file(part.with_extension("etag"));
-            let (name, system) = match system {
-                Some(system) => {
-                    let name = download::safe_name(&name);
-                    fs::rename(&part, downloads.join(&name))?;
-                    (name, system)
-                }
-                None => {
-                    let found = rom_in_zip(&part, listed, enabled);
-                    let _ = fs::remove_file(&part);
-                    let Some((name, bytes, system)) = found else { continue };
-                    cache::write_atomic(&downloads.join(&name), &bytes)?;
-                    (name, system)
-                }
-            };
-            return Ok(Downloaded { file: format!("downloads/{name}"), system: system.id, upload_id: upload.id, etag });
+            if let Some(done) = self.take(game_url, candidate, &cdn, (listed, enabled), cancel, progress)? {
+                return Ok(done);
+            }
         }
         Err(Error::NoFile)
     }
@@ -305,6 +285,183 @@ impl Itch {
     }
     pub fn retry_for(&self) -> Duration {
         self.retry_for
+    }
+
+    /// One upload from its CDN address (valid for a minute) into
+    /// `HOME/downloads/`: `None` when it turned out not to be a ROM of an
+    /// enabled system.
+    fn take(
+        &self,
+        game_url: &str,
+        candidate: Candidate,
+        cdn: &str,
+        (listed, enabled): (&str, &dyn Fn(&str) -> bool),
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u8),
+    ) -> Result<Option<Downloaded>, Error> {
+        let downloads = self.home.join("downloads");
+        fs::create_dir_all(&downloads)?;
+        let upload = match &candidate {
+            Candidate::Rom(u, _) | Candidate::Maybe(u) => u.clone(),
+        };
+        let (name, system) = match candidate {
+            Candidate::Rom(u, system) => (u.name, Some(system)),
+            Candidate::Maybe(_) => {
+                let Some(name) = self.real_name(&cdn)? else { return Ok(None) };
+                let system = systems::system_for_file(&name, listed).filter(|s| enabled(s.id));
+                if system.is_none() && !name.to_ascii_lowercase().ends_with(".zip") {
+                    return Ok(None);
+                }
+                (name, system)
+            }
+        };
+        let part = downloads.join(format!(".{}.part", upload.id));
+        crate::log!("download {game_url}: upload {} ({})", upload.id, upload.name);
+        let etag = self.fetch(&cdn, &part, cancel, progress)?;
+        let _ = fs::remove_file(part.with_extension("etag"));
+        let (name, system) = match system {
+            Some(system) => {
+                let name = download::safe_name(&name);
+                fs::rename(&part, downloads.join(&name))?;
+                (name, system)
+            }
+            None => {
+                let found = rom_in_zip(&part, listed, enabled);
+                let _ = fs::remove_file(&part);
+                let Some((name, bytes, system)) = found else { return Ok(None) };
+                cache::write_atomic(&downloads.join(&name), &bytes)?;
+                (name, system)
+            }
+        };
+        Ok(Some(Downloaded { file: format!("downloads/{name}"), system: system.id, upload_id: upload.id, etag }))
+    }
+
+    /// An answer of itch.io's API. A key the API refuses (401, 403) is a
+    /// signed-out account.
+    fn api(&self, req: Request) -> Result<String, Error> {
+        let sent = self.net.send(&req);
+        let reached = !matches!(sent, Err(NetError::Offline(_)));
+        self.reach.store(if reached { 1 } else { 2 }, Ordering::Relaxed);
+        let resp = sent?;
+        match resp.status {
+            200 => Ok(resp.text(MAX_PAGE)?),
+            401 | 403 if req.bearer.is_some() => Err(Error::SignedOut),
+            s => Err(Error::Other(format!("HTTP {s} from the itch.io API"))),
+        }
+    }
+
+    /// Step 2 of the QR code login: what the QR code and the screen show.
+    pub fn login_start(&self, pkce: &Pkce) -> Result<Started, Error> {
+        let form = [
+            ("client_id", account::CLIENT_ID),
+            ("scope", account::SCOPES),
+            ("code_challenge", pkce.challenge.as_str()),
+            ("code_challenge_method", "S256"),
+        ];
+        let resp = self.net.send(&Request::post(format!("{}/oauth/device", account::API), &form))?;
+        match resp.status {
+            200 => account::parse_started(&resp.text(MAX_PAGE)?).ok_or_else(|| Error::Parse("login start".into())),
+            // Not approved for QR code login (yet), or its redirect is not
+            // urn:itchio:poll.
+            404 => Err(Error::NotApproved),
+            s => Err(Error::Other(format!("HTTP {s} starting the itch.io login"))),
+        }
+    }
+
+    /// Step 4: whether the user decided. An unknown or used code is expired.
+    pub fn login_poll(&self, device_code: &str) -> Result<Poll, Error> {
+        let form = [("client_id", account::CLIENT_ID), ("device_code", device_code)];
+        let resp = self.net.send(&Request::post(format!("{}/oauth/device/poll", account::API), &form))?;
+        match resp.status {
+            200 => account::parse_poll(&resp.text(MAX_PAGE)?).ok_or_else(|| Error::Parse("login poll".into())),
+            400 => Ok(Poll::Expired),
+            s => Err(Error::Other(format!("HTTP {s} waiting for the itch.io login"))),
+        }
+    }
+
+    /// Step 5: the approved code for the user's key, and their name.
+    pub fn login_finish(&self, code: &str, pkce: &Pkce, device: &str) -> Result<Account, Error> {
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("code_verifier", pkce.verifier.as_str()),
+            ("redirect_uri", account::REDIRECT),
+            ("client_id", account::CLIENT_ID),
+            ("device_info", device),
+        ];
+        let resp = self.net.send(&Request::post(format!("{}/oauth/token", account::API), &form))?;
+        if resp.status != 200 {
+            return Err(Error::Other(format!("HTTP {} finishing the itch.io login", resp.status)));
+        }
+        let key = account::parse_token(&resp.text(MAX_PAGE)?).ok_or_else(|| Error::Parse("login token".into()))?;
+        self.account(&key, false)
+    }
+
+    /// The account a key belongs to (`/profile`); also checks a typed key.
+    pub fn account(&self, key: &str, typed: bool) -> Result<Account, Error> {
+        let body = self.api(Request::get(format!("{}/profile", account::API)).api(key))?;
+        let name = account::parse_profile(&body).ok_or_else(|| Error::Parse("profile".into()))?;
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        Ok(Account { key: key.to_string(), name, since, typed })
+    }
+
+    /// The games the user owns, newest first, one entry per game; up to
+    /// 2000 keys (20 pages of 100).
+    pub fn owned(&self, key: &str) -> Result<Vec<Owned>, Error> {
+        let mut games: Vec<Owned> = Vec::new();
+        for page in 1..=20 {
+            let url = format!("{}/profile/owned-keys?page={page}&per_page=100", account::API);
+            let body = self.api(Request::get(url).api(key))?;
+            let (found, any) = account::parse_owned(&body).ok_or_else(|| Error::Parse("owned keys".into()))?;
+            for g in found {
+                if !games.iter().any(|o| o.game_id == g.game_id) {
+                    games.push(g);
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+        Ok(games)
+    }
+
+    /// A game the user owns, through the API: its files, a download
+    /// session, and the file's address, read from the redirect without
+    /// following it so the key never reaches the download server.
+    pub fn owned_download(
+        &self,
+        key: &str,
+        owned: &Owned,
+        (listed, enabled): (&str, &dyn Fn(&str) -> bool),
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u8),
+    ) -> Result<Downloaded, Error> {
+        let (game, key_id) = (owned.game_id, owned.key_id);
+        let body = self.api(Request::get(format!("{}/games/{game}/uploads?download_key_id={key_id}", account::API)).api(key))?;
+        let uploads = account::parse_uploads(&body).ok_or_else(|| Error::Parse("uploads".into()))?;
+        for candidate in download::candidates(&uploads, listed, enabled) {
+            let upload = match &candidate {
+                Candidate::Rom(u, _) | Candidate::Maybe(u) => u.id,
+            };
+            let mut post = Request::post(format!("{}/games/{game}/download-sessions", account::API), &[]);
+            post.bearer = Some(key.to_string());
+            let session = account::parse_session(&self.api(post)?).ok_or_else(|| Error::Parse("download session".into()))?;
+            let link = format!("{}/uploads/{upload}/download?download_key_id={key_id}&uuid={session}", account::API);
+            let resp = self.net.send(&Request { no_redirect: true, ..Request::get(link).api(key) })?;
+            let cdn = match resp.status {
+                301 | 302 | 303 | 307 | 308 => resp.header("location").filter(|l| l.starts_with("https://")).map(str::to_string),
+                401 | 403 => return Err(Error::SignedOut),
+                _ => None,
+            }
+            .ok_or_else(|| Error::Other(format!("HTTP {} for the file of {}", resp.status, owned.title)))?;
+            if crate::http::is_api(&cdn) {
+                return Err(Error::Parse("the file stayed on the API".into()));
+            }
+            if let Some(done) = self.take(&owned.url, candidate, &cdn, (listed, enabled), cancel, progress)? {
+                return Ok(done);
+            }
+        }
+        Err(Error::NoFile)
     }
 
     /// Steps 1 and 2 of the free flow: the download key and its page.

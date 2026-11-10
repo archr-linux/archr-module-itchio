@@ -9,10 +9,12 @@
 //! see (see [`Live`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::catalog::{self, Item, Source};
 use crate::game::GameDetail;
+use crate::account::{Account, Owned, Pkce, Poll, Started};
 use crate::itch::{Downloaded, Error, Itch};
 use crate::ports::Port;
 use crate::settings::Sort;
@@ -32,7 +34,22 @@ pub enum Task {
     /// Covers of the items around the visible part of a list, nearest
     /// first: (item id, image url). Stops when the window moves on.
     Covers { screen: String, generation: u64, window: u64, jobs: Vec<(String, String)> },
-    Download { id: String, url: String, csrf: Option<String>, listed: String, enabled: Vec<&'static str> },
+    Download {
+        id: String,
+        url: String,
+        csrf: Option<String>,
+        listed: String,
+        enabled: Vec<&'static str>,
+        /// A game the user bought: through the API with their key.
+        owned: Option<(String, Owned)>,
+    },
+    /// QR code login, from the code to the key; `stop` when the user
+    /// closed the code.
+    Login { pkce: Pkce, stop: Arc<AtomicBool>, device: String },
+    /// A key typed in the settings: whose it is.
+    CheckKey { key: String },
+    /// The games the user owns.
+    Owned { key: String },
     /// Installed games to compare with their pages, one after the other.
     Updates { games: Vec<UpdateCheck> },
 }
@@ -67,6 +84,19 @@ pub enum Done {
     Waiting { id: String },
     /// `None`: the page could not be read this time.
     Update { id: String, newer: Option<bool> },
+    /// The login's code is ready for the screen.
+    LoginCode(Started),
+    LoginEnd(Result<Account, LoginFail>),
+    Owned(Result<Vec<Owned>, Error>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginFail {
+    Denied,
+    Expired,
+    /// The user closed the code.
+    Stopped,
+    Error(Error),
 }
 
 /// A full feed page has 36 items.
@@ -143,6 +173,8 @@ impl Task {
             Task::Download { id, .. } => Some(Done::Downloaded { id: id.clone(), result: Err(error()) }),
             Task::Shots { id, jobs } => jobs.first().map(|(index, _)| Done::Shot { id: id.clone(), index: *index, path: None }),
             Task::Covers { .. } | Task::Updates { .. } => None,
+            Task::Login { .. } | Task::CheckKey { .. } => Some(Done::LoginEnd(Err(LoginFail::Error(error())))),
+            Task::Owned { .. } => Some(Done::Owned(Err(error()))),
         }
     }
 
@@ -242,14 +274,19 @@ impl Task {
                     }
                 }
             }
-            Task::Download { id, url, csrf, listed, enabled } => {
+            Task::Download { id, url, csrf, listed, enabled, owned } => {
                 let enabled_fn = |s: &str| enabled.contains(&s);
                 let started = Instant::now();
                 let mut pause = Duration::from_secs(2);
                 let result = loop {
                     let result = {
                         let mut progress = |percent| emit(Done::Progress { id: id.clone(), percent });
-                        itch.download(&url, csrf.as_deref(), &listed, &enabled_fn, cancel, &mut progress)
+                        match &owned {
+                            Some((key, game)) => {
+                                itch.owned_download(key, game, (&listed, &enabled_fn), cancel, &mut progress)
+                            }
+                            None => itch.download(&url, csrf.as_deref(), &listed, &enabled_fn, cancel, &mut progress),
+                        }
                     };
                     // The partial file stays: the next try asks for the rest.
                     if !matches!(result, Err(Error::Offline)) || started.elapsed() >= itch.retry_for() {
@@ -263,6 +300,12 @@ impl Task {
                 };
                 emit(Done::Downloaded { id, result });
             }
+            Task::Login { pkce, stop, device } => {
+                let end = login(itch, &pkce, &stop, &device, cancel, emit);
+                emit(Done::LoginEnd(end));
+            }
+            Task::CheckKey { key } => emit(Done::LoginEnd(itch.account(&key, true).map_err(LoginFail::Error))),
+            Task::Owned { key } => emit(Done::Owned(itch.owned(&key))),
             Task::Updates { games } => {
                 for game in games {
                     if cancel.load(Ordering::Relaxed) {
@@ -289,4 +332,51 @@ fn rest(cancel: &AtomicBool, time: Duration) -> bool {
         std::thread::sleep(Duration::from_millis(100));
     }
     !cancel.load(Ordering::Relaxed)
+}
+
+/// The QR code login, from asking for a code to the user's key.
+fn login(
+    itch: &Itch,
+    pkce: &Pkce,
+    stop: &AtomicBool,
+    device: &str,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(Done),
+) -> Result<Account, LoginFail> {
+    let started = itch.login_start(pkce).map_err(LoginFail::Error)?;
+    let deadline = Instant::now() + Duration::from_secs(started.expires_in);
+    let mut interval = Duration::from_secs(started.interval);
+    let device_code = started.device_code.clone();
+    emit(Done::LoginCode(started));
+    let stopped = || stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed);
+    loop {
+        if !rest_until(&stopped, interval) {
+            return Err(LoginFail::Stopped);
+        }
+        if Instant::now() >= deadline {
+            return Err(LoginFail::Expired);
+        }
+        match itch.login_poll(&device_code) {
+            Ok(Poll::Pending) => {}
+            Ok(Poll::Approved(code)) => return itch.login_finish(&code, pkce, device).map_err(LoginFail::Error),
+            Ok(Poll::Denied) => return Err(LoginFail::Denied),
+            Ok(Poll::Expired) => return Err(LoginFail::Expired),
+            // Asked too often: wait longer; offline for a moment: go on.
+            Err(Error::RateLimited) => interval = (interval * 2).min(Duration::from_secs(60)),
+            Err(Error::Offline) => {}
+            Err(e) => return Err(LoginFail::Error(e)),
+        }
+    }
+}
+
+/// Sleeps `time` unless `stopped` turns true first (false then).
+fn rest_until(stopped: &dyn Fn() -> bool, time: Duration) -> bool {
+    let end = Instant::now() + time;
+    while Instant::now() < end {
+        if stopped() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    !stopped()
 }
