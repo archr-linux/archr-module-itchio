@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use crate::cache::{self, Cache};
 use crate::catalog::{self, Item, Source};
-use crate::download::{self, Candidate, MAX_FILE};
+use crate::download::{self, Candidate, DownloadPage, MAX_FILE};
 use crate::feed;
 use crate::game::{self, GameDetail};
 use crate::http::{NetError, Request, Transport};
@@ -98,11 +98,19 @@ pub struct Itch {
     /// 2 unreachable. Shared by every clone, read by the app for its
     /// "offline" badge.
     reach: Arc<AtomicU8>,
+    /// How long a download that lost the network keeps trying again.
+    retry_for: Duration,
 }
 
 impl Itch {
     pub fn new(net: Arc<dyn Transport>, home: &Path) -> Self {
-        Itch { net, cache: Cache::new(home), home: home.to_path_buf(), reach: Arc::new(AtomicU8::new(0)) }
+        Itch {
+            net,
+            cache: Cache::new(home),
+            home: home.to_path_buf(),
+            reach: Arc::new(AtomicU8::new(0)),
+            retry_for: Duration::from_secs(180),
+        }
     }
 
     /// `Some(false)` after a request failed for lack of network, `Some(true)`
@@ -245,14 +253,7 @@ impl Itch {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(u8),
     ) -> Result<Downloaded, Error> {
-        let form = [("csrf_token", csrf.unwrap_or("")), ("suggested_amount", "0")];
-        let answer = self.text(Request::post(format!("{game_url}/download_url"), &form), MAX_PAGE)?;
-        let page_url = download::json_url(&answer).map_err(Error::NotFree)?;
-        if !page_url.starts_with(&format!("{game_url}/download/")) {
-            return Err(Error::Parse(format!("unexpected download page {page_url}")));
-        }
-        let key_id = download::key_id(&page_url).ok_or_else(|| Error::Parse("download key".into()))?;
-        let page = download::parse_page(&self.text(Request::get(&page_url), MAX_PAGE)?).map_err(Error::Parse)?;
+        let (key_id, page) = self.download_page(game_url, csrf)?;
         let downloads = self.home.join("downloads");
         fs::create_dir_all(&downloads)?;
         for candidate in download::candidates(&page.uploads, listed, enabled) {
@@ -294,6 +295,52 @@ impl Itch {
             return Ok(Downloaded { file: format!("downloads/{name}"), system: system.id, upload_id: upload.id, etag });
         }
         Err(Error::NoFile)
+    }
+
+    /// How long a download that lost the network (Wi-Fi off, a suspend)
+    /// keeps trying again from where it stopped.
+    pub fn with_retry(mut self, retry_for: Duration) -> Self {
+        self.retry_for = retry_for;
+        self
+    }
+    pub fn retry_for(&self) -> Duration {
+        self.retry_for
+    }
+
+    /// Steps 1 and 2 of the free flow: the download key and its page.
+    fn download_page(&self, game_url: &str, csrf: Option<&str>) -> Result<(u64, DownloadPage), Error> {
+        let form = [("csrf_token", csrf.unwrap_or("")), ("suggested_amount", "0")];
+        let answer = self.text(Request::post(format!("{game_url}/download_url"), &form), MAX_PAGE)?;
+        let page_url = download::json_url(&answer).map_err(Error::NotFree)?;
+        if !page_url.starts_with(&format!("{game_url}/download/")) {
+            return Err(Error::Parse(format!("unexpected download page {page_url}")));
+        }
+        let key_id = download::key_id(&page_url).ok_or_else(|| Error::Parse("download key".into()))?;
+        let page = download::parse_page(&self.text(Request::get(&page_url), MAX_PAGE)?).map_err(Error::Parse)?;
+        Ok((key_id, page))
+    }
+
+    /// Whether the game's page offers a newer file than the installed one:
+    /// that upload is gone and another file for the system took its place,
+    /// or the CDN serves a different file (`ETag`) under it. Without a kept
+    /// `ETag` an upload still there counts as the same.
+    pub fn newer(
+        &self,
+        game_url: &str,
+        csrf: Option<&str>,
+        installed: (&str, u64, Option<&str>),
+    ) -> Result<bool, Error> {
+        let (system, upload_id, etag) = installed;
+        let (key_id, page) = self.download_page(game_url, csrf)?;
+        if !page.uploads.iter().any(|u| u.id == upload_id) {
+            return Ok(download::has_file_for(&page.uploads, system));
+        }
+        let Some(old) = etag else { return Ok(false) };
+        let form = [("csrf_token", page.csrf.as_str()), ("download_key_id", &key_id.to_string())];
+        let answer = self.text(Request::post(format!("{game_url}/file/{upload_id}"), &form), MAX_PAGE)?;
+        let cdn = download::json_url(&answer).map_err(Error::Parse)?;
+        let resp = self.net.send(&Request { probe: true, ..Request::get(&cdn) })?;
+        Ok(resp.header("etag").is_some_and(|e| e != old))
     }
 
     /// The file name the CDN gives an upload (`Content-Disposition`).

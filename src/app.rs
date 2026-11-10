@@ -5,7 +5,7 @@
 //! Screens: `catalog` (chips per system, sort, paging), `search`, and
 //! `game:<item id>` (detail with Download / Play / Remove / QR).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -20,7 +20,7 @@ use crate::protocol::{self, Incoming, RpcError};
 use crate::settings::{self, Content, Hidden, Settings, Sort};
 use crate::state::{Installed, Ready, State};
 use crate::systems;
-use crate::tasks::{cover_stem, Done, Live, Task};
+use crate::tasks::{cover_stem, Done, Live, Task, UpdateCheck};
 
 /// The spec's page size for `screen.show` and each `append`.
 const CHUNK: usize = 50;
@@ -112,6 +112,9 @@ pub struct App {
     offline_shown: bool,
     /// The launcher draws `screen.qr` (listed in `initialize.capabilities`).
     qr: bool,
+    /// The launcher puts a new version in the old one's place
+    /// (`rom.install.replace`); an older one would install a second copy.
+    replace: bool,
     /// Why the last download or install of a game failed, shown on its
     /// detail screen until the next try.
     last_error: HashMap<String, Value>,
@@ -119,6 +122,10 @@ pub struct App {
     live: Arc<Live>,
     /// Numbers the cover windows (see `Task::Covers`).
     window: u64,
+    /// Downloads waiting for the network to come back.
+    waiting: HashSet<String>,
+    /// Installed games already compared with their pages this session.
+    checked: HashSet<String>,
 }
 
 impl App {
@@ -149,9 +156,12 @@ impl App {
             open: None,
             offline_shown: false,
             qr: false,
+            replace: false,
             last_error: HashMap::new(),
             live: Arc::default(),
             window: 0,
+            waiting: HashSet::new(),
+            checked: HashSet::new(),
         }
     }
 
@@ -201,10 +211,12 @@ impl App {
                     self.sort = self.settings.sort;
                 }
                 self.qr = has_capability(params.get("capabilities"), "screen.qr");
+                self.replace = has_capability(params.get("capabilities"), "rom.install.replace");
                 if let Some(id) = &id {
                     self.out.push(protocol::reply(id, json!({"ready": true})));
                 }
                 self.start();
+                self.check_updates(None);
                 return;
             }
             "shutdown" => {
@@ -387,7 +399,9 @@ impl App {
             ("remove", Some(id)) => self.remove(&id),
             ("show-qr", Some(id)) if self.qr => {
                 if let Some(item) = self.find(&id).cloned() {
-                    self.send("screen.qr", json!({"title": item.feed.title, "value": item.feed.url, "text": "@qr.text"}));
+                    let paid = self.details.get(&id).is_some_and(|d| !d.game.price.downloadable());
+                    let text = if paid { "@qr.buy_text" } else { "@qr.text" };
+                    self.send("screen.qr", json!({"id": "page", "title": item.feed.title, "value": item.feed.url, "text": text}));
                 }
             }
             (other, _) => eprintln!("itchio: unknown action {other}"),
@@ -423,6 +437,7 @@ impl App {
                         log!("rom.install {id}: installed as {game_key}");
                         if let Some(ready) = self.state.ready.remove(&id) {
                             let _ = std::fs::remove_file(self.home().join(&ready.file));
+                            self.state.updates.remove(&id);
                             let installed = Installed {
                                 system: ready.system,
                                 game_key,
@@ -475,6 +490,7 @@ impl App {
                     Ok(v) if v.get("removed").and_then(Value::as_bool) == Some(false) => {}
                     Ok(_) => {
                         self.state.installed.remove(&id);
+                        self.state.updates.remove(&id);
                         self.state.save();
                         self.summary();
                         self.toast(json!("@toast.removed"), "info");
@@ -615,6 +631,9 @@ impl App {
                 self.send("screen.patch", json!({"screen": screen, "target": format!("item:{id}"), "image": path}));
             }
             Done::Progress { id, percent } => {
+                if self.waiting.remove(&id) {
+                    self.patch_button(&id);
+                }
                 if let Some(Job::Downloading(p)) = self.jobs.get_mut(&id) {
                     if *p != percent {
                         *p = percent;
@@ -622,7 +641,28 @@ impl App {
                     }
                 }
             }
-            Done::Downloaded { id, result } => self.downloaded(&id, result),
+            Done::Downloaded { id, result } => {
+                self.waiting.remove(&id);
+                self.downloaded(&id, result);
+            }
+            Done::Waiting { id } => {
+                if self.waiting.insert(id.clone()) {
+                    log!("download {id}: lost the network, trying again");
+                    self.patch_button(&id);
+                }
+            }
+            Done::Update { id, newer } => {
+                let changed = match newer {
+                    Some(true) => self.state.updates.insert(id.clone()),
+                    Some(false) => self.state.updates.remove(&id),
+                    None => false,
+                };
+                if changed {
+                    log!("update {id}: {}", if newer == Some(true) { "a newer file" } else { "up to date" });
+                    self.state.save();
+                    self.refresh(&id);
+                }
+            }
         }
         self.sync_offline();
     }
@@ -921,6 +961,9 @@ impl App {
             Some(Job::Downloading(_) | Job::Installing(_)) => return (json!("@badge.downloading"), "info"),
             Some(Job::Removing) | None => {}
         }
+        if self.state.updates.contains(id) && self.state.installed.contains_key(id) {
+            return (json!("@badge.update"), "info");
+        }
         if self.state.installed.contains_key(id) {
             return (json!("@badge.installed"), "good");
         }
@@ -974,6 +1017,7 @@ impl App {
     fn open_detail(&mut self, id: &str) {
         let Some(item) = self.find(id).cloned() else { return };
         self.open = Some(id.to_string());
+        self.check_updates(Some(id));
         if self.details.contains_key(id) {
             self.show_detail(id);
             return;
@@ -1007,7 +1051,7 @@ impl App {
             }
             (None, Some(e), None) => {
                 screen["text"] = json!(if *e == Error::Offline { "@error.offline_game" } else { "@error.read" });
-                screen["buttons"] = json!(self.qr_button().into_iter().collect::<Vec<_>>());
+                screen["buttons"] = json!(self.qr_button(false).into_iter().collect::<Vec<_>>());
                 self.send("screen.show", screen);
                 return;
             }
@@ -1025,7 +1069,7 @@ impl App {
             screen["image"] = Value::Null;
             screen["gallery"] = json!([]);
             screen["text"] = json!(text);
-            screen["buttons"] = json!(self.qr_button().into_iter().collect::<Vec<_>>());
+            screen["buttons"] = json!(self.qr_button(false).into_iter().collect::<Vec<_>>());
             self.send("screen.show", screen);
             return;
         }
@@ -1058,8 +1102,8 @@ impl App {
             if let Some(g) = &game.genre {
                 facts.push(fact("@fact.genre", json!(g), None));
             }
-            if !game.price.downloadable() {
-                // Bought on the site; the address, until the launcher draws QR codes.
+            if !game.price.downloadable() && !self.qr {
+                // Bought on the site; the address, where the launcher draws no QR code.
                 let address = item.feed.url.trim_start_matches("https://").to_string();
                 facts.push(fact("@fact.buy", json!(address), Some("info")));
             }
@@ -1074,6 +1118,9 @@ impl App {
             let name = ready.file.rsplit('/').next().unwrap_or(&ready.file);
             facts.push(fact("@fact.downloaded", json!(format!("{name} · {}", human_size(ready.size))), Some("good")));
         }
+        if self.updatable(id) {
+            facts.push(fact("@fact.update", json!("@update_available"), Some("info")));
+        }
         if let Some(e) = self.last_error.get(id) {
             facts.push(fact("@fact.error", e.clone(), Some("bad")));
         }
@@ -1087,15 +1134,23 @@ impl App {
         let mut buttons = Vec::new();
         match (self.jobs.get(id), self.state.installed.get(id)) {
             (Some(Job::Downloading(p)), _) => {
-                buttons.push(json!({"id": "get", "label": "@downloading", "icon": "download", "action": "none", "progress": p}))
+                let label = if self.waiting.contains(id) { "@download_waiting" } else { "@downloading" };
+                buttons.push(json!({"id": "get", "label": label, "icon": "download", "action": "none", "progress": p}))
             }
             (Some(Job::Installing(p)), _) => {
                 buttons.push(json!({"id": "get", "label": "@installing", "icon": "download", "action": "none", "progress": p}))
             }
             (Some(Job::Removing), _) => buttons.push(json!({"id": "get", "label": "@removing", "icon": "trash-2", "action": "none"})),
             (None, Some(g)) => {
+                // A newer file: fetched first, then put in the old one's place.
+                if g.port.is_none() && self.state.ready.contains_key(id) {
+                    buttons.push(button("@install_update", "download", "install"));
+                } else if self.updatable(id) && game.price.downloadable() {
+                    let label = if self.state.partial.contains(id) { "@resume_download" } else { "@update" };
+                    buttons.push(button(label, "download", "download"));
+                }
                 if !g.game_key.is_empty() {
-                    buttons.push(button("@play", "play", "play"));
+                    buttons.push(json!({"id": "play", "label": "@play", "icon": "play", "action": "play"}));
                 }
                 buttons.push(json!({"id": "remove", "label": "@remove", "icon": "trash-2", "action": "remove"}));
             }
@@ -1112,12 +1167,60 @@ impl App {
             (None, None) if game.price.downloadable() => buttons.push(button("@download", "download", "download")),
             (None, None) => {}
         }
-        buttons.extend(self.qr_button());
+        buttons.extend(self.qr_button(!game.price.downloadable()));
         buttons
     }
 
-    fn qr_button(&self) -> Option<Value> {
-        self.qr.then(|| json!({"id": "page", "label": "@qr.page", "icon": "qr-code", "action": "show-qr"}))
+    /// The game's page on the phone; for a game on sale, where to buy it.
+    fn qr_button(&self, paid: bool) -> Option<Value> {
+        let label = if paid { "@qr.buy" } else { "@qr.page" };
+        self.qr.then(|| json!({"id": "page", "label": label, "icon": "qr-code", "action": "show-qr"}))
+    }
+
+    /// An installed ROM (not a port) whose page offers a newer file.
+    fn updatable(&self, id: &str) -> bool {
+        self.replace
+            && self.state.updates.contains(id)
+            && self.state.installed.get(id).is_some_and(|g| g.port.is_none())
+    }
+
+    /// Installed games (not ports) compared with their pages: all of them
+    /// at most once a day when the app opens, or the one whose page was
+    /// just opened, once a session.
+    fn check_updates(&mut self, only: Option<&str>) {
+        if !self.replace {
+            return;
+        }
+        let now = now_secs();
+        if only.is_none() && now.saturating_sub(self.state.updates_checked) < UPDATE_EVERY {
+            return;
+        }
+        let games: Vec<UpdateCheck> = self
+            .state
+            .installed
+            .iter()
+            .filter(|(id, g)| g.port.is_none() && g.upload_id != 0 && only.is_none_or(|o| o == id.as_str()))
+            .filter(|(id, _)| !self.checked.contains(*id))
+            .filter_map(|(id, g)| {
+                Some(UpdateCheck {
+                    id: id.clone(),
+                    url: game_url(id)?,
+                    system: g.system.clone(),
+                    upload_id: g.upload_id,
+                    etag: g.etag.clone(),
+                })
+            })
+            .take(MAX_UPDATE_CHECKS)
+            .collect();
+        self.checked.extend(games.iter().map(|g| g.id.clone()));
+        if only.is_none() {
+            self.state.updates_checked = now;
+            self.state.save();
+        }
+        if !games.is_empty() {
+            log!("update: checking {} installed games", games.len());
+            self.tasks.push(Task::Updates { games });
+        }
     }
 
     fn patch_button(&mut self, id: &str) {
@@ -1125,6 +1228,7 @@ impl App {
             return;
         }
         let (label, progress) = match self.jobs.get(id) {
+            Some(Job::Downloading(p)) if self.waiting.contains(id) => ("@download_waiting", *p),
             Some(Job::Downloading(p)) => ("@downloading", *p),
             Some(Job::Installing(p)) => ("@installing", *p),
             _ => return,
@@ -1136,7 +1240,10 @@ impl App {
 
     /// Step one for ROMs: fetch the file into `HOME/downloads/`.
     fn download(&mut self, id: &str) {
-        if self.busy_or_done(id) || self.state.ready.contains_key(id) || self.port(id).is_some() {
+        // An installed game downloads again only for its newer file.
+        let busy = self.jobs.contains_key(id) || self.external(id);
+        let installed = self.state.installed.contains_key(id) && !self.updatable(id);
+        if busy || installed || self.state.ready.contains_key(id) || self.port(id).is_some() {
             return;
         }
         let Some(item) = self.find(id).cloned() else { return };
@@ -1200,15 +1307,18 @@ impl App {
         self.refresh(id);
     }
 
-    fn busy_or_done(&self, id: &str) -> bool {
-        self.jobs.contains_key(id) || self.state.installed.contains_key(id) || self.external(id)
-    }
-
     /// Step two: hand the downloaded ROM to the launcher, or, for a port,
     /// ask the launcher to run PortMaster. Sent at once: the press is the
     /// user action the launcher requires.
     fn install(&mut self, id: &str) {
-        if self.busy_or_done(id) {
+        // An installed game takes its downloaded newer file in its place.
+        let replace = self
+            .state
+            .installed
+            .get(id)
+            .filter(|g| self.replace && g.port.is_none() && !g.game_key.is_empty() && self.state.ready.contains_key(id))
+            .map(|g| g.game_key.clone());
+        if self.jobs.contains_key(id) || self.external(id) || self.state.installed.contains_key(id) && replace.is_none() {
             return;
         }
         self.last_error.remove(id);
@@ -1236,7 +1346,7 @@ impl App {
         self.jobs.insert(id.to_string(), Job::Installing(0));
         self.ask(
             "rom.install",
-            json!({"system": ready.system, "file": ready.file, "name": title, "cover": cover, "meta": meta}),
+            json!({"system": ready.system, "file": ready.file, "name": title, "cover": cover, "meta": meta, "replace": replace}),
             Pending::Install { id: id.to_string() },
         );
         self.refresh(id);
@@ -1382,4 +1492,20 @@ fn list_of(v: &Value, field: &str, key: &str) -> Vec<String> {
         .flatten()
         .filter_map(|e| e.as_str().or_else(|| e.get(key).and_then(Value::as_str)).map(str::to_string))
         .collect()
+}
+
+/// Installed games are compared with their pages at most this often.
+const UPDATE_EVERY: u64 = 24 * 60 * 60;
+/// At most this many installed games are compared in one go.
+const MAX_UPDATE_CHECKS: usize = 20;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// `author/slug` (a game's id) → `https://author.itch.io/slug`.
+fn game_url(id: &str) -> Option<String> {
+    let (author, slug) = id.split_once('/')?;
+    let url = format!("https://{author}.itch.io/{slug}");
+    (crate::feed::game_id(&url).as_deref() == Some(id)).then_some(url)
 }

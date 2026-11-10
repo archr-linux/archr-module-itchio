@@ -9,6 +9,7 @@
 //! see (see [`Live`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::catalog::{self, Item, Source};
 use crate::game::GameDetail;
@@ -32,7 +33,21 @@ pub enum Task {
     /// first: (item id, image url). Stops when the window moves on.
     Covers { screen: String, generation: u64, window: u64, jobs: Vec<(String, String)> },
     Download { id: String, url: String, csrf: Option<String>, listed: String, enabled: Vec<&'static str> },
+    /// Installed games to compare with their pages, one after the other.
+    Updates { games: Vec<UpdateCheck> },
 }
+
+/// An installed game as the app recorded it.
+#[derive(Debug, Clone)]
+pub struct UpdateCheck {
+    pub id: String,
+    pub url: String,
+    pub system: String,
+    pub upload_id: u64,
+    pub etag: Option<String>,
+}
+
+
 
 #[derive(Debug)]
 pub enum Done {
@@ -48,6 +63,10 @@ pub enum Done {
     Cover { screen: String, id: String, path: String },
     Progress { id: String, percent: u8 },
     Downloaded { id: String, result: Result<Downloaded, Error> },
+    /// The download lost the network and waits to try again.
+    Waiting { id: String },
+    /// `None`: the page could not be read this time.
+    Update { id: String, newer: Option<bool> },
 }
 
 /// A full feed page has 36 items.
@@ -105,7 +124,7 @@ pub fn cover_stem(id: &str) -> String {
 impl Task {
     /// Whether the pool should run it before background work.
     pub fn urgent(&self) -> bool {
-        !matches!(self, Task::Covers { .. })
+        !matches!(self, Task::Covers { .. } | Task::Updates { .. })
     }
 
     /// What the app hears if the task dies on a panic, so nothing waits
@@ -123,7 +142,7 @@ impl Task {
             Task::Detail { id, .. } => Some(Done::Detail { id: id.clone(), result: Err(error()), cover: None }),
             Task::Download { id, .. } => Some(Done::Downloaded { id: id.clone(), result: Err(error()) }),
             Task::Shots { id, jobs } => jobs.first().map(|(index, _)| Done::Shot { id: id.clone(), index: *index, path: None }),
-            Task::Covers { .. } => None,
+            Task::Covers { .. } | Task::Updates { .. } => None,
         }
     }
 
@@ -225,12 +244,49 @@ impl Task {
             }
             Task::Download { id, url, csrf, listed, enabled } => {
                 let enabled_fn = |s: &str| enabled.contains(&s);
-                let result = {
-                    let mut progress = |percent| emit(Done::Progress { id: id.clone(), percent });
-                    itch.download(&url, csrf.as_deref(), &listed, &enabled_fn, cancel, &mut progress)
+                let started = Instant::now();
+                let mut pause = Duration::from_secs(2);
+                let result = loop {
+                    let result = {
+                        let mut progress = |percent| emit(Done::Progress { id: id.clone(), percent });
+                        itch.download(&url, csrf.as_deref(), &listed, &enabled_fn, cancel, &mut progress)
+                    };
+                    // The partial file stays: the next try asks for the rest.
+                    if !matches!(result, Err(Error::Offline)) || started.elapsed() >= itch.retry_for() {
+                        break result;
+                    }
+                    emit(Done::Waiting { id: id.clone() });
+                    if !rest(cancel, pause) {
+                        break Err(Error::Cancelled);
+                    }
+                    pause = (pause * 2).min(Duration::from_secs(15));
                 };
                 emit(Done::Downloaded { id, result });
             }
+            Task::Updates { games } => {
+                for game in games {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let newer = itch.detail(&game.id, &game.url).ok().and_then(|detail| {
+                        let installed = (game.system.as_str(), game.upload_id, game.etag.as_deref());
+                        itch.newer(&game.url, detail.value.csrf.as_deref(), installed).ok()
+                    });
+                    emit(Done::Update { id: game.id, newer });
+                }
+            }
         }
     }
+}
+
+/// Sleeps `time` unless the task is cancelled first (false then).
+fn rest(cancel: &AtomicBool, time: Duration) -> bool {
+    let end = Instant::now() + time;
+    while Instant::now() < end {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    !cancel.load(Ordering::Relaxed)
 }

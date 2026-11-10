@@ -292,6 +292,30 @@ fn an_interrupted_download_offers_resume() {
 }
 
 #[test]
+fn a_download_that_loses_the_network_goes_on_when_it_comes_back() {
+    let home = common::temp_home("comeback");
+    let mut h = Harness::retrying(home, Fake::site(), json!({}), std::time::Duration::from_secs(30));
+    h.initialize(json!({}));
+    h.send(call("screen.select", json!({"item":OPOSSUM})));
+    // As after a suspend: no network for a moment, then back.
+    h.net.offline.store(true, Ordering::Relaxed);
+    let net = h.net.clone();
+    let back = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        net.offline.store(false, Ordering::Relaxed);
+    });
+    h.clear();
+    h.send(request(2, "action.invoke", json!({"action":"download","context":{"item":OPOSSUM}})));
+    back.join().unwrap();
+    assert!(
+        h.sent("screen.patch").iter().any(|m| m["params"]["label"] == "@download_waiting"),
+        "the button says it waits for the network"
+    );
+    assert!(h.sent("screen.toast").is_empty(), "no error: it went on");
+    assert_eq!(h.last("screen.show")["params"]["buttons"][0]["action"], "install");
+}
+
+#[test]
 fn a_download_error_gives_its_cause() {
     let net = Fake::site();
     let mut h = Harness::new("cause", net, json!({}));
@@ -362,7 +386,18 @@ fn qr_button_only_with_the_capability() {
     let buttons = h.last("screen.show")["params"]["buttons"].clone();
     assert_eq!(buttons.as_array().unwrap().last().unwrap()["action"], "show-qr");
     h.send(request(2, "action.invoke", json!({"action":"show-qr","context":{"item":OPOSSUM}})));
-    assert_eq!(h.last("screen.qr")["params"]["value"], "https://benjelter.itch.io/opossum-country");
+    let qr = &h.last("screen.qr")["params"];
+    assert_eq!(qr["value"], "https://benjelter.itch.io/opossum-country");
+    assert_eq!(qr["id"], "page", "the launcher wants an id to close it by");
+    assert_eq!(qr["text"], "@qr.text");
+    // A game on sale: bought on the phone, no address to copy by hand.
+    h.send(call("screen.select", json!({"item":"2think/glory-hunters"})));
+    let detail = h.last("screen.show")["params"].clone();
+    let button = detail["buttons"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!((button["action"].as_str(), button["label"].as_str()), (Some("show-qr"), Some("@qr.buy")));
+    assert!(detail["facts"].as_array().unwrap().iter().all(|f| f["title"] != "@fact.buy"));
+    h.send(request(3, "action.invoke", json!({"action":"show-qr","context":{"item":"2think/glory-hunters"}})));
+    assert_eq!(h.last("screen.qr")["params"]["text"], "@qr.buy_text");
 
     let mut h = started("noqr", json!({}));
     h.send(call("screen.select", json!({"item":OPOSSUM})));
@@ -456,6 +491,63 @@ fn portmaster_chip_and_install() {
     assert_eq!(h.last("screen.show")["params"]["buttons"][0]["action"], "play");
     h.send(request(6, "action.invoke", json!({"action":"remove","context":{"item":"port:100liljumps.zip"}})));
     assert_eq!(h.last("port.remove")["params"], json!({"name":"100liljumps.zip"}));
+}
+
+#[test]
+fn a_newer_file_on_the_page_is_offered_and_takes_the_old_ones_place() {
+    let mut h = downloaded("update");
+    h.send(request(3, "action.invoke", json!({"action":"install","context":{"item":OPOSSUM}})));
+    let id = h.request_id("rom.install");
+    assert!(h.last("rom.install")["params"]["replace"].is_null(), "a first install replaces nothing");
+    h.answer(id, json!({"game_key":"gbc/Opossum Country.gbc"}));
+    // Installed from an upload the page no longer has, a day ago.
+    let path = h.home.join("state.json");
+    let mut state: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    state["installed"][OPOSSUM]["upload_id"] = json!(999);
+    state["updates_checked"] = json!(0);
+    std::fs::write(&path, state.to_string()).unwrap();
+    let home = h.home.clone();
+    // A launcher that cannot put a file in another's place is never asked to.
+    let mut old = Harness::at(home.clone(), Fake::site(), json!({}));
+    old.initialize(json!({}));
+    assert!(old.net.urls().iter().all(|u| !u.contains("download_url")), "nothing checked");
+    old.send(call("screen.select", json!({"item":OPOSSUM})));
+    assert_eq!(old.last("screen.show")["params"]["buttons"][0]["action"], "play");
+    let mut h = Harness::at(home, Fake::site(), json!({}));
+    h.initialize_with(json!({}), json!(["screen.show", "rom.install", "rom.install.replace"]));
+    let id = h.request_id("rom.list");
+    h.answer(id, json!({"games": [{"game_key":"gbc/Opossum Country.gbc","system":"gbc"}]}));
+    let badge = h.sent("screen.patch").into_iter().rev().find(|p| p["params"]["target"] == format!("item:{OPOSSUM}")).unwrap();
+    assert_eq!(badge["params"]["badge"], "@badge.update", "found once the list was out");
+    h.send(call("screen.select", json!({"item":OPOSSUM})));
+    let detail = h.last("screen.show")["params"].clone();
+    assert_eq!(detail["buttons"][0]["label"], "@update");
+    assert_eq!(detail["buttons"][1]["action"], "play", "the old version still plays");
+    assert!(detail["facts"].as_array().unwrap().iter().any(|f| f["title"] == "@fact.update"));
+    h.send(request(4, "action.invoke", json!({"action":"download","context":{"item":OPOSSUM}})));
+    assert_eq!(h.last("screen.show")["params"]["buttons"][0]["label"], "@install_update");
+    h.send(request(5, "action.invoke", json!({"action":"install","context":{"item":OPOSSUM}})));
+    assert_eq!(h.last("rom.install")["params"]["replace"], "gbc/Opossum Country.gbc");
+    let id = h.request_id("rom.install");
+    h.answer(id, json!({"game_key":"gbc/Opossum Country.gbc"}));
+    let detail = h.last("screen.show")["params"].clone();
+    assert_eq!(detail["buttons"][0]["action"], "play");
+    let state: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(state["installed"][OPOSSUM]["upload_id"], 3100619);
+    assert!(state["updates"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn an_installed_game_still_on_the_page_has_no_update() {
+    let mut h = downloaded("no-update");
+    h.send(request(3, "action.invoke", json!({"action":"install","context":{"item":OPOSSUM}})));
+    let id = h.request_id("rom.install");
+    h.answer(id, json!({"game_key":"gbc/Opossum Country.gbc"}));
+    h.send(call("screen.back", json!({"screen": format!("game:{OPOSSUM}")})));
+    h.send(call("screen.select", json!({"item":OPOSSUM})));
+    let detail = h.last("screen.show")["params"].clone();
+    assert_eq!(detail["buttons"][0]["action"], "play");
+    assert!(detail["facts"].as_array().unwrap().iter().all(|f| f["title"] != "@fact.update"));
 }
 
 #[test]

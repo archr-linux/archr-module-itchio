@@ -169,6 +169,12 @@ pub fn candidates(uploads: &[Upload], listed: &str, enabled: &dyn Fn(&str) -> bo
     roms.into_iter().map(|(_, _, c)| c).chain(maybes).collect()
 }
 
+/// The page still has a file the app could install for `system` (a ROM of
+/// it, or an archive that may hold one).
+pub fn has_file_for(uploads: &[Upload], system: &str) -> bool {
+    !candidates(uploads, system, &|s| s == system).is_empty()
+}
+
 /// "name.ext" with a short alphanumeric extension and no spaces after the dot.
 fn has_extension(name: &str) -> bool {
     name.rsplit_once('.')
@@ -273,4 +279,14 @@ mod tests {
         assert_eq!(safe_name(".hidden"), "hidden");
         assert_eq!(safe_name(""), "download");
     }
+
+    #[test]
+    fn a_replaced_upload_counts_only_with_a_file_for_the_system() {
+        let up = |id, name: &str| Upload { id, name: name.into(), size: Some(1000) };
+        assert!(has_file_for(&[up(2, "tobu-v2.gb")], "gb"));
+        assert!(has_file_for(&[up(2, "tobu.zip")], "gb"));
+        assert!(!has_file_for(&[up(2, "tobu-windows.exe"), up(3, "manual.pdf")], "gb"));
+        assert!(!has_file_for(&[], "gb"));
+    }
+
 }

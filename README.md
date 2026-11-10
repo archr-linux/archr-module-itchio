@@ -41,19 +41,33 @@ launcher, com o tema do usuário. Especificação:
   autor, ano, preço (grátis, "pague quanto
   quiser" ou pago), tamanho, gênero e descrição; botões **Baixar**, **Jogar** e
   **Remover** (o launcher pergunta antes de remover). O botão **Página no
-  itch.io** (QR) só aparece quando o launcher anuncia `screen.qr` em
-  `initialize.capabilities`; nesta versão do launcher ele não existe.
+  itch.io** abre um QR (`screen.qr`) com a página do jogo; num jogo à venda
+  ele vira **Comprar no celular**. Os dois só aparecem quando o launcher
+  anuncia `screen.qr` em `initialize.capabilities`; sem isso, um jogo à
+  venda mostra o endereço numa linha "Para comprar em".
 - **Baixar e Instalar**, dois passos no detalhe:
   1. **Baixar** (com progresso) traz o arquivo para `HOME/downloads/`: só
      jogos grátis e "pague quanto quiser", só arquivos com a extensão de um
      sistema ligado. Um `.zip` (ROM junto com manual e capa) é aberto e só a
-     ROM fica. Um download interrompido mostra **Continuar download** e
-     retoma de onde parou (`Range`), mesmo depois de fechar o app.
+     ROM fica. Se a rede cai no meio (Wi-Fi desligado, o aparelho
+     suspenso), o botão mostra **Esperando a rede…** e o download tenta de
+     novo sozinho, de onde parou, por até 3 minutos (2 s, 4 s… até 15 s entre
+     as tentativas). Depois disso, ou ao fechar o app, ele mostra
+     **Continuar download** e retoma de onde parou (`Range`).
   2. **Instalar** manda `rom.install` na hora (o aperto é a ação do usuário
      que o launcher exige); o launcher copia a ROM, a capa e os dados para a
      biblioteca, e o arquivo baixado é apagado. Depois: **Jogar** e
      **Remover**. Um arquivo baixado e não instalado continua oferecendo
      **Instalar** ao reabrir o app, e **Apagar download** (X).
+- **Atualizações**: o app guarda de que arquivo do itch.io veio cada jogo
+  instalado (o `upload_id` e o `ETag` do CDN). Uma vez por dia, ao abrir, e
+  ao abrir o detalhe de um jogo instalado, ele compara com a página do jogo:
+  se aquele arquivo saiu e outro para o sistema entrou, ou se o CDN serve
+  outro arquivo com o mesmo id, a lista mostra o selo **Atualização** e o
+  detalhe, **Atualizar**. Baixar e **Instalar atualização** trocam o jogo
+  no lugar (`rom.install` com `replace`): mesmo arquivo, mesmo nome, os saves
+  continuam. Só com um launcher que anuncia `rom.install.replace`; ports
+  não entram (o PortMaster cuida dos dele).
 - **Falhas** aparecem num aviso e numa linha "Última tentativa" no detalhe,
   com o motivo (o do launcher, quando é ele que recusa), e vão para o log.
 - **PortMaster**: jogos do itch.io que o catálogo público do PortMaster

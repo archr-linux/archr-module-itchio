@@ -54,6 +54,12 @@ pub struct State {
     /// Downloads started and not finished: their partial file resumes.
     #[serde(default)]
     pub partial: BTreeSet<String>,
+    /// Installed games whose page offers a newer file.
+    #[serde(default)]
+    pub updates: BTreeSet<String>,
+    /// When the installed games were last checked for one (seconds since 1970).
+    #[serde(default)]
+    pub updates_checked: u64,
     #[serde(skip)]
     path: PathBuf,
 }

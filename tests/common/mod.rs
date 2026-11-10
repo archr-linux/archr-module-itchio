@@ -148,7 +148,13 @@ impl Harness {
     }
 
     pub fn at(home: PathBuf, net: Arc<Fake>, settings: Value) -> Harness {
-        let itch = Itch::new(net.clone(), &home);
+        // A download that loses the network gives up at once, unless a
+        // test says otherwise (`retrying`).
+        Harness::retrying(home, net, settings, std::time::Duration::ZERO)
+    }
+
+    pub fn retrying(home: PathBuf, net: Arc<Fake>, settings: Value, retry: std::time::Duration) -> Harness {
+        let itch = Itch::new(net.clone(), &home).with_retry(retry);
         let app = App::new(itch.clone(), &settings);
         Harness { app, itch, net, home, out: Vec::new(), hold: false, held: Vec::new() }
     }
@@ -212,9 +218,14 @@ impl Harness {
     }
 
     pub fn initialize(&mut self, settings: Value) {
+        self.initialize_with(settings, serde_json::json!({}));
+    }
+
+    /// As a launcher that lists these methods in `capabilities`.
+    pub fn initialize_with(&mut self, settings: Value, capabilities: Value) {
         self.send(serde_json::json!({"jsonrpc":"2.0","id":"init","method":"initialize","params":{
             "api_version":4,"launcher_version":"0.4.0","language":"en","device":"RK3326","settings":settings,
-            "permissions":{},"capabilities":{}}}));
+            "permissions":{},"capabilities":capabilities}}));
     }
 
     /// Messages with this method, in order.
