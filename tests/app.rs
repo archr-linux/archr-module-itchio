@@ -523,6 +523,7 @@ fn a_newer_file_on_the_page_is_offered_and_takes_the_old_ones_place() {
     let detail = h.last("screen.show")["params"].clone();
     assert_eq!(detail["buttons"][0]["label"], "@update");
     assert_eq!(detail["buttons"][1]["action"], "play", "the old version still plays");
+    assert_eq!(detail["buttons"].as_array().unwrap().len(), 3, "never four side by side");
     assert!(detail["facts"].as_array().unwrap().iter().any(|f| f["title"] == "@fact.update"));
     h.send(request(4, "action.invoke", json!({"action":"download","context":{"item":OPOSSUM}})));
     assert_eq!(h.last("screen.show")["params"]["buttons"][0]["label"], "@install_update");

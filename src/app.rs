@@ -124,6 +124,8 @@ pub struct App {
     window: u64,
     /// Downloads waiting for the network to come back.
     waiting: HashSet<String>,
+    /// The list a game's page was opened from.
+    under: &'static str,
     /// Installed games already compared with their pages this session.
     checked: HashSet<String>,
 }
@@ -161,6 +163,7 @@ impl App {
             live: Arc::default(),
             window: 0,
             waiting: HashSet::new(),
+            under: "catalog",
             checked: HashSet::new(),
         }
     }
@@ -241,6 +244,7 @@ impl App {
                 return;
             }
             "screen.select" => {
+                self.under = if s("screen") == "search" { "search" } else { "catalog" };
                 self.open_detail(&s("item"));
                 Some(json!({}))
             }
@@ -249,6 +253,15 @@ impl App {
                 if chip != self.chip && (chip == "all" || self.settings.shows(&chip)) {
                     self.chip = chip;
                     self.reload();
+                }
+                Some(json!({}))
+            }
+            "screen.back" => {
+                // Back from a game's page to the list under it: that list's
+                // wait sign comes back if it is still loading.
+                if s("screen").starts_with("game:") {
+                    self.open = None;
+                    self.busy_if_loading(self.under);
                 }
                 Some(json!({}))
             }
@@ -841,8 +854,15 @@ impl App {
             self.show_list(key);
         }
         // Any show or patch ends the launcher's busy sign; keep it while
-        // sources are still on their way.
-        if loading {
+        // sources are still on their way, but only over the list itself:
+        // the sign covers whatever screen is on top.
+        if loading && self.open.is_none() {
+            self.busy_if_loading(key);
+        }
+    }
+
+    fn busy_if_loading(&mut self, key: &'static str) {
+        if self.lists.get(key).is_some_and(|l| l.loading) {
             self.send("screen.busy", json!({"text": if key == "search" { "@busy.search" } else { "@busy.list" }}));
         }
     }
@@ -1167,7 +1187,11 @@ impl App {
             (None, None) if game.price.downloadable() => buttons.push(button("@download", "download", "download")),
             (None, None) => {}
         }
-        buttons.extend(self.qr_button(!game.price.downloadable()));
+        // Three buttons at most: a fourth squeezes them all. The page on
+        // the phone gives way to an update, and comes back after it.
+        if buttons.len() < MAX_BUTTONS {
+            buttons.extend(self.qr_button(!game.price.downloadable()));
+        }
         buttons
     }
 
@@ -1493,6 +1517,9 @@ fn list_of(v: &Value, field: &str, key: &str) -> Vec<String> {
         .filter_map(|e| e.as_str().or_else(|| e.get(key).and_then(Value::as_str)).map(str::to_string))
         .collect()
 }
+
+/// Buttons on a game's page that still read well side by side.
+const MAX_BUTTONS: usize = 3;
 
 /// Installed games are compared with their pages at most this often.
 const UPDATE_EVERY: u64 = 24 * 60 * 60;
