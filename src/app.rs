@@ -132,6 +132,8 @@ pub struct App {
     /// What they own, by game id (`author/slug`), once read.
     owned: Option<HashMap<String, Owned>>,
     owned_loading: bool,
+    /// Games the user owns with no file for an enabled system.
+    no_file: HashSet<String>,
     /// A QR code login waiting for the phone: set it to stop it.
     login: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The device's name, for itch.io's list of signed-in devices.
@@ -177,6 +179,7 @@ impl App {
             account: None,
             owned: None,
             owned_loading: false,
+            no_file: HashSet::new(),
             login: None,
             device: String::new(),
             checked: HashSet::new(),
@@ -719,6 +722,14 @@ impl App {
                 }
             }
             Done::LoginEnd(end) => self.login_end(end),
+            Done::OwnedFiles { id, fits } => {
+                if fits == Some(false) && self.no_file.insert(id.clone()) {
+                    log!("owned {id}: no file for an enabled system");
+                    if self.open.as_deref() == Some(id.as_str()) {
+                        self.show_detail(&id);
+                    }
+                }
+            }
             Done::Owned(result) => {
                 self.owned_loading = false;
                 match result {
@@ -1066,7 +1077,11 @@ impl App {
         }
         let (badge, tone) = self.badge(item);
         let label = chip_label(&item.system);
-        let subtitle = if item.feed.summary.is_empty() { label.to_string() } else { format!("{label} · {}", item.feed.summary) };
+        let subtitle = match (label.is_empty(), item.feed.summary.is_empty()) {
+            (_, true) => label.to_string(),
+            (true, false) => item.feed.summary.clone(),
+            (false, false) => format!("{label} · {}", item.feed.summary),
+        };
         json!({
             "id": item.feed.id, "title": item.feed.title, "subtitle": subtitle, "badge": badge, "tone": tone,
             "image": self.itch.cache().image(&cover_stem(&item.feed.id)),
@@ -1139,6 +1154,10 @@ impl App {
         let Some(item) = self.find(id).cloned() else { return };
         self.open = Some(id.to_string());
         self.check_updates(Some(id));
+        if let Some((key, game)) = self.owned_key(id).filter(|_| !self.no_file.contains(id)) {
+            let enabled = self.settings.chips().into_iter().filter(|c| systems::by_id(c).is_some()).collect();
+            self.tasks.push(Task::OwnedFiles { id: id.to_string(), key, game, enabled });
+        }
         if self.details.contains_key(id) {
             self.show_detail(id);
             return;
@@ -1194,7 +1213,8 @@ impl App {
             self.send("screen.show", screen);
             return;
         }
-        let mut subtitle = vec![chip_label(&item.system).to_string()];
+        // A game the user bought has no system until its files are known.
+        let mut subtitle: Vec<String> = Some(chip_label(&item.system)).filter(|l| !l.is_empty()).map(str::to_string).into_iter().collect();
         if !game.author.is_empty() {
             subtitle.push(game.author.clone());
         }
@@ -1242,6 +1262,9 @@ impl App {
         if self.updatable(id) {
             facts.push(fact("@fact.update", json!("@update_available"), Some("info")));
         }
+        if self.no_file.contains(id) {
+            facts.push(fact("@fact.files", json!("@no_file_here"), Some("muted")));
+        }
         if let Some(e) = self.last_error.get(id) {
             facts.push(fact("@fact.error", e.clone(), Some("bad")));
         }
@@ -1266,7 +1289,7 @@ impl App {
                 // A newer file: fetched first, then put in the old one's place.
                 if g.port.is_none() && self.state.ready.contains_key(id) {
                     buttons.push(button("@install_update", "download", "install"));
-                } else if self.updatable(id) && (game.price.downloadable() || self.owns(id)) {
+                } else if self.updatable(id) && (game.price.downloadable() || self.owned_gettable(id)) {
                     let label = if self.state.partial.contains(id) { "@resume_download" } else { "@update" };
                     buttons.push(button(label, "download", "download"));
                 }
@@ -1282,10 +1305,10 @@ impl App {
                 buttons.push(json!({"id": "delete", "label": "@delete_download", "icon": "trash-2",
                                     "action": "delete-download", "key": "x"}));
             }
-            (None, None) if self.state.partial.contains(id) && (game.price.downloadable() || self.owns(id)) => {
+            (None, None) if self.state.partial.contains(id) && (game.price.downloadable() || self.owned_gettable(id)) => {
                 buttons.push(button("@resume_download", "download", "download"))
             }
-            (None, None) if game.price.downloadable() || self.owns(id) => {
+            (None, None) if game.price.downloadable() && !self.no_file.contains(id) || self.owned_gettable(id) => {
                 buttons.push(button("@download", "download", "download"))
             }
             (None, None) => {}
@@ -1309,6 +1332,12 @@ impl App {
     /// The user owns this game (a key from their account).
     fn owns(&self, id: &str) -> bool {
         self.owned.as_ref().is_some_and(|o| o.contains_key(id))
+    }
+
+    /// A game the user owns that has a file for this console (as far as
+    /// we know: until its files are listed, it is offered).
+    fn owned_gettable(&self, id: &str) -> bool {
+        self.owns(id) && !self.no_file.contains(id)
     }
 
     /// The key and the game, for a download through the API.
@@ -1540,7 +1569,7 @@ impl App {
             return;
         }
         let Some(d) = self.details.get(id) else { return };
-        if !d.game.price.downloadable() && !self.owns(id) {
+        if !d.game.price.downloadable() && !self.owned_gettable(id) {
             self.fail(id, json!("@error.not_free"));
             return;
         }

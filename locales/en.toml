@@ -129,3 +129,5 @@
 "confirm.logout" = "Sign out of itch.io on this console?"
 "row.api_key" = "API key (advanced)"
 "row.api_key_sub" = "Instead of the phone: a key from itch.io › Settings › API keys"
+"fact.files" = "Files"
+"no_file_here" = "None for this console"

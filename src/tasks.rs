@@ -50,6 +50,8 @@ pub enum Task {
     CheckKey { key: String },
     /// The games the user owns.
     Owned { key: String },
+    /// Whether a game the user owns has a file for an enabled system.
+    OwnedFiles { id: String, key: String, game: Owned, enabled: Vec<&'static str> },
     /// Installed games to compare with their pages, one after the other.
     Updates { games: Vec<UpdateCheck> },
 }
@@ -88,6 +90,8 @@ pub enum Done {
     LoginCode(Started),
     LoginEnd(Result<Account, LoginFail>),
     Owned(Result<Vec<Owned>, Error>),
+    /// `None`: its files could not be listed this time.
+    OwnedFiles { id: String, fits: Option<bool> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +179,7 @@ impl Task {
             Task::Covers { .. } | Task::Updates { .. } => None,
             Task::Login { .. } | Task::CheckKey { .. } => Some(Done::LoginEnd(Err(LoginFail::Error(error())))),
             Task::Owned { .. } => Some(Done::Owned(Err(error()))),
+            Task::OwnedFiles { id, .. } => Some(Done::OwnedFiles { id: id.clone(), fits: None }),
         }
     }
 
@@ -250,7 +255,11 @@ impl Task {
             Task::Detail { id, url, cover } => {
                 let result = itch.detail(&id, &url).map(|f| Box::new(f.value));
                 let cover_path = match &result {
-                    Ok(detail) => cover.or_else(|| detail.cover.clone()).and_then(|u| itch.image(&u, &cover_stem(&id))),
+                    // A picture the launcher cannot draw (an animated GIF as
+                    // the API gives it) gives way to the page's own.
+                    Ok(detail) => cover
+                        .and_then(|u| itch.image(&u, &cover_stem(&id)))
+                        .or_else(|| detail.cover.as_deref().and_then(|u| itch.image(u, &cover_stem(&id)))),
                     Err(_) => None,
                 };
                 emit(Done::Detail { id, result, cover: cover_path });
@@ -269,7 +278,10 @@ impl Task {
                     {
                         return;
                     }
-                    if let Some(path) = itch.image(&url, &cover_stem(&id)) {
+                    let path = itch
+                        .image(&url, &cover_stem(&id))
+                        .or_else(|| page_cover(itch, &id).and_then(|u| itch.image(&u, &cover_stem(&id))));
+                    if let Some(path) = path {
                         emit(Done::Cover { screen: screen.clone(), id, path });
                     }
                 }
@@ -306,6 +318,11 @@ impl Task {
             }
             Task::CheckKey { key } => emit(Done::LoginEnd(itch.account(&key, true).map_err(LoginFail::Error))),
             Task::Owned { key } => emit(Done::Owned(itch.owned(&key))),
+            Task::OwnedFiles { id, key, game, enabled } => {
+                let enabled_fn = |s: &str| enabled.contains(&s);
+                let fits = itch.owned_fits(&key, &game, &enabled_fn).ok();
+                emit(Done::OwnedFiles { id, fits });
+            }
             Task::Updates { games } => {
                 for game in games {
                     if cancel.load(Ordering::Relaxed) {
@@ -379,4 +396,13 @@ fn rest_until(stopped: &dyn Fn() -> bool, time: Duration) -> bool {
         std::thread::sleep(Duration::from_millis(100));
     }
     !stopped()
+}
+
+/// The cover of a game's page (`og:image`), for a picture the launcher
+/// cannot draw (the API gives animated GIFs as they were uploaded).
+fn page_cover(itch: &Itch, id: &str) -> Option<String> {
+    let (author, slug) = id.split_once('/')?;
+    let url = format!("https://{author}.itch.io/{slug}");
+    crate::feed::game_id(&url).filter(|g| g == id)?;
+    itch.detail(id, &url).ok()?.value.cover
 }

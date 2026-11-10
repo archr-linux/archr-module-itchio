@@ -425,6 +425,15 @@ impl Itch {
         Ok(games)
     }
 
+    /// Whether a game the user owns has a file the app can install.
+    pub fn owned_fits(&self, key: &str, owned: &Owned, enabled: &dyn Fn(&str) -> bool) -> Result<bool, Error> {
+        let (game, key_id) = (owned.game_id, owned.key_id);
+        let body = self.api(Request::get(format!("{}/games/{game}/uploads?download_key_id={key_id}", account::API)).api(key))?;
+        let uploads = account::parse_uploads(&body).ok_or_else(|| Error::Parse("uploads".into()))?;
+        // A ROM by its name only: an archive may as well be the PC build.
+        Ok(download::candidates(&uploads, "", enabled).iter().any(|c| matches!(c, Candidate::Rom(..))))
+    }
+
     /// A game the user owns, through the API: its files, a download
     /// session, and the file's address, read from the redirect without
     /// following it so the key never reaches the download server.

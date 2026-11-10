@@ -129,3 +129,5 @@
 "confirm.logout" = "Выйти из itch.io на этой консоли?"
 "row.api_key" = "Ключ API (для опытных)"
 "row.api_key_sub" = "Вместо телефона: ключ из itch.io › Settings › API keys"
+"fact.files" = "Файлы"
+"no_file_here" = "Нет для этой консоли"

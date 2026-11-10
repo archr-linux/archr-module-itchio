@@ -129,3 +129,5 @@
 "confirm.logout" = "¿Salir de itch.io en esta consola?"
 "row.api_key" = "Clave de API (avanzado)"
 "row.api_key_sub" = "En lugar del móvil: una clave de itch.io › Settings › API keys"
+"fact.files" = "Archivos"
+"no_file_here" = "Ninguno para esta consola"
