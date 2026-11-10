@@ -68,6 +68,18 @@ launcher, com o tema do usuário. Especificação:
   no lugar (`rom.install` com `replace`): mesmo arquivo, mesmo nome, os saves
   continuam. Só com um launcher que anuncia `rom.install.replace`; ports
   não entram (o PortMaster cuida dos dele).
+- **Comprados** (chip, quando o launcher anuncia `screen.qr`): sem conta, o
+  item **Entrar com o celular** abre o login por QR do itch.io (device
+  authorization grant com PKCE, aplicativo OAuth do ArchR, client ID
+  `1dd2c8d4056e4fdec26511e144482da3`): o código QR e o código curto para
+  conferir no celular; B fecha e cancela. Conectado, a lista traz os jogos
+  da conta (`/profile/owned-keys`) e eles baixam como os grátis, pela API
+  (`/games/<id>/uploads`, `download-sessions`, e o endereço do arquivo lido
+  do redirecionamento sem segui-lo). A chave fica em `HOME/account.json`
+  (0600) e só vai para `https://api.itch.io/`. Enquanto o itch.io não libera
+  o login por QR para o ArchR, ele responde 404 e o app avisa; a linha
+  **Chave da API** (secreta) nos ajustes serve no lugar. **Sair** apaga a
+  chave.
 - **Falhas** aparecem num aviso e numa linha "Última tentativa" no detalhe,
   com o motivo (o do launcher, quando é ele que recusa), e vão para o log.
 - **PortMaster**: jogos do itch.io que o catálogo público do PortMaster
