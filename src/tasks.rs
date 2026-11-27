@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::catalog::{self, Item, Source};
 use crate::game::GameDetail;
-use crate::account::{Account, Owned, Pkce, Poll, Started};
+use crate::account::{self, Account, Owned, Pkce, Poll, Started};
 use crate::itch::{Downloaded, Error, Itch};
 use crate::ports::Port;
 use crate::settings::Sort;
@@ -357,7 +357,7 @@ fn rest(cancel: &AtomicBool, time: Duration) -> bool {
     !cancel.load(Ordering::Relaxed)
 }
 
-/// The QR code login, from asking for a code to the user's key.
+/// The QR code login, from the code on the screen to the user's key.
 fn login(
     itch: &Itch,
     pkce: &Pkce,
@@ -366,10 +366,10 @@ fn login(
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(Done),
 ) -> Result<Account, LoginFail> {
-    let started = itch.login_start(pkce).map_err(LoginFail::Error)?;
-    let deadline = Instant::now() + Duration::from_secs(started.expires_in);
-    let mut interval = Duration::from_secs(started.interval);
-    let device_code = started.device_code.clone();
+    let started = Started::new(pkce).map_err(|e| LoginFail::Error(Error::Other(e.to_string())))?;
+    let deadline = Instant::now() + Duration::from_secs(account::LOGIN_TIME);
+    let mut interval = Duration::from_secs(account::LOGIN_EVERY);
+    let state = started.state.clone();
     emit(Done::LoginCode(started));
     let stopped = || stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed);
     loop {
@@ -379,7 +379,7 @@ fn login(
         if Instant::now() >= deadline {
             return Err(LoginFail::Expired);
         }
-        match itch.login_poll(&device_code) {
+        match itch.login_poll(&state) {
             Ok(Poll::Pending) => {}
             Ok(Poll::Approved(code)) => return itch.login_finish(&code, pkce, device).map_err(LoginFail::Error),
             Ok(Poll::Denied) => return Err(LoginFail::Denied),

@@ -1,12 +1,15 @@
 //! The user's itch.io account, for the games they bought.
 //!
-//! Signing in is itch.io's QR code login (OAuth device authorization grant
-//! with PKCE, <https://itch.io/docs/api/oauth>): the app asks for a login,
-//! the launcher draws the address as a QR code with a short code, the user
-//! approves it on their phone, and the app trades the result for an API key.
-//! Nothing is typed on the console. Until itch.io approves ArchR's OAuth
-//! application for this flow, the start answers 404; an API key typed in the
-//! module's settings (a secret row) works meanwhile.
+//! Signing in is itch.io's OAuth authorization code flow with PKCE
+//! (<https://itch.io/docs/api/oauth>), finished on the phone: the launcher
+//! draws itch.io's login address as a QR code; the user
+//! approves it on their phone, itch.io sends the phone to arch-r.io's
+//! callback page with a one-time code, and that page leaves the code on
+//! arch-r.io under this login's `state` for a few minutes. The app fetches it
+//! from there and trades it for an API key itself, with the PKCE verifier
+//! that never leaves the console: the code alone is worth nothing. Nothing is
+//! typed on the console. An API key typed in the module's settings (a secret
+//! row) works as well.
 //!
 //! The key is kept in `HOME/account.json` (mode 0600, the module's own
 //! user) and only ever sent to `https://api.itch.io/` (see `http.rs`).
@@ -23,9 +26,56 @@ use serde_json::Value;
 pub const CLIENT_ID: &str = "1dd2c8d4056e4fdec26511e144482da3";
 /// What the app needs: the user's name, what they own, and its files.
 pub const SCOPES: &str = "profile:me profile:owned game:view:uploads";
-/// The redirect of the device flow: the result is polled for.
-pub const REDIRECT: &str = "urn:itchio:poll";
+/// arch-r.io's page that itch.io sends the phone to with the code; the
+/// OAuth application's "Authorization callback URL", exactly.
+pub const REDIRECT: &str = "https://arch-r.io/itchio/callback/";
+/// Where that page leaves the code, by `state`, for a few minutes.
+pub const RELAY: &str = "https://arch-r.io/api/itchio-login/";
 pub const API: &str = "https://api.itch.io";
+/// How long a login waits for the phone, and how often it looks.
+pub const LOGIN_TIME: u64 = 600;
+pub const LOGIN_EVERY: u64 = 3;
+
+/// The letters of a login's `state`: 32, 5 bits each.
+const LETTERS: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+/// 52 letters, 260 random bits: the state is the only name of the code on
+/// arch-r.io, so it must not be guessed (arch-r.io's own check:
+/// `^[2-9A-HJ-NP-Z]{52}$`).
+pub const STATE_LEN: usize = 52;
+
+/// A new login's `state`.
+pub fn new_state() -> std::io::Result<String> {
+    let mut bytes = [0u8; STATE_LEN];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
+        .map_err(|_| std::io::Error::other("no random numbers"))?;
+    Ok(bytes.iter().map(|b| LETTERS[(b & 31) as usize] as char).collect())
+}
+
+/// itch.io's login address for one attempt, which the QR code holds.
+pub fn login_url(state: &str, pkce: &Pkce) -> String {
+    let query = [
+        ("client_id", CLIENT_ID),
+        ("scope", SCOPES),
+        ("redirect_uri", REDIRECT),
+        ("response_type", "code"),
+        ("code_challenge", pkce.challenge.as_str()),
+        ("code_challenge_method", "S256"),
+        ("state", state),
+    ];
+    let query: Vec<String> = query.iter().map(|(k, v)| format!("{k}={}", encode(v))).collect();
+    format!("https://itch.io/user/oauth?{}", query.join("&"))
+}
+
+/// Percent-encoding of a query value (RFC 3986 unreserved kept).
+fn encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
 
 /// PKCE for one login attempt: the verifier stays on the device, only the
 /// challenge leaves it first.
@@ -52,25 +102,16 @@ impl Pkce {
 /// A login waiting for the user's phone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Started {
-    pub device_code: String,
-    pub user_code: String,
+    pub state: String,
     /// What the QR code holds.
     pub url: String,
-    pub interval: u64,
-    pub expires_in: u64,
 }
 
-pub fn parse_started(body: &str) -> Option<Started> {
-    let v: Value = serde_json::from_str(body).ok()?;
-    let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-    let url = s("verification_uri_complete").filter(|u| u.starts_with("https://itch.io/"))?;
-    Some(Started {
-        device_code: s("device_code").filter(|c| !c.is_empty())?,
-        user_code: s("user_code").filter(|c| !c.is_empty() && c.len() <= 16)?,
-        url,
-        interval: v.get("interval").and_then(Value::as_u64).unwrap_or(5).clamp(1, 60),
-        expires_in: v.get("expires_in").and_then(Value::as_u64).unwrap_or(600).min(3600),
-    })
+impl Started {
+    pub fn new(pkce: &Pkce) -> std::io::Result<Started> {
+        let state = new_state()?;
+        Ok(Started { url: login_url(&state, pkce), state })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,15 +122,15 @@ pub enum Poll {
     Expired,
 }
 
-pub fn parse_poll(body: &str) -> Option<Poll> {
-    let v: Value = serde_json::from_str(body).ok()?;
-    Some(match v.get("status")?.as_str()? {
-        "pending" => Poll::Pending,
-        "approved" => Poll::Approved(v.get("code")?.as_str()?.to_string()),
-        "denied" => Poll::Denied,
-        "expired" => Poll::Expired,
-        _ => return None,
-    })
+/// What the callback page left on arch-r.io: `code=<code>` when the user
+/// approved, `error=<why>` when they refused (or itch.io refused the login).
+pub fn parse_relay(body: &str) -> Option<Poll> {
+    let body = body.trim();
+    if let Some(code) = body.strip_prefix("code=") {
+        let ok = !code.is_empty() && code.len() <= 512 && code.bytes().all(|b| b.is_ascii_graphic());
+        return ok.then(|| Poll::Approved(code.to_string()));
+    }
+    body.starts_with("error=").then_some(Poll::Denied)
 }
 
 /// `{"access_token": ...}` from the token exchange.
@@ -236,14 +277,28 @@ mod tests {
     }
 
     #[test]
+    fn a_login_asks_itch_io_to_send_the_phone_to_arch_r_io() {
+        let pkce = Pkce::from_verifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".into());
+        let started = Started::new(&pkce).unwrap();
+        assert_eq!(started.state.len(), STATE_LEN);
+        assert!(started.state.bytes().all(|b| LETTERS.contains(&b)));
+        assert_ne!(started.state, Started::new(&pkce).unwrap().state);
+        assert_eq!(
+            login_url("KX7T4MPB", &pkce),
+            "https://itch.io/user/oauth?client_id=1dd2c8d4056e4fdec26511e144482da3\
+             &scope=profile%3Ame%20profile%3Aowned%20game%3Aview%3Auploads\
+             &redirect_uri=https%3A%2F%2Farch-r.io%2Fitchio%2Fcallback%2F&response_type=code\
+             &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=KX7T4MPB"
+        );
+    }
+
+    #[test]
     fn the_flow_answers() {
-        let started = parse_started(r#"{"device_code":"Gm0k","user_code":"KX7T-4MPB","verification_uri":"https://itch.io/user/oauth/device","verification_uri_complete":"https://itch.io/user/oauth/device?code=tQ8w","expires_in":600,"interval":5}"#).unwrap();
-        assert_eq!(started.user_code, "KX7T-4MPB");
-        assert_eq!(started.url, "https://itch.io/user/oauth/device?code=tQ8w");
-        assert!(parse_started(r#"{"device_code":"x","user_code":"y","verification_uri_complete":"https://evil.example/"}"#).is_none());
-        assert_eq!(parse_poll(r#"{"status":"pending"}"#), Some(Poll::Pending));
-        assert_eq!(parse_poll(r#"{"status":"approved","code":"hWf3"}"#), Some(Poll::Approved("hWf3".into())));
-        assert_eq!(parse_poll(r#"{"status":"denied"}"#), Some(Poll::Denied));
+        assert_eq!(parse_relay("code=hWf3\n"), Some(Poll::Approved("hWf3".into())));
+        assert_eq!(parse_relay("error=access_denied"), Some(Poll::Denied));
+        assert_eq!(parse_relay("code="), None);
+        assert_eq!(parse_relay("code=a b"), None);
+        assert_eq!(parse_relay("<html>"), None);
         assert_eq!(parse_token(r#"{"access_token":"KEY","token_type":"bearer"}"#).as_deref(), Some("KEY"));
         assert_eq!(parse_profile(r#"{"user":{"username":"leafo","display_name":""}}"#).as_deref(), Some("leafo"));
         assert_eq!(parse_session(r#"{"uuid":"a1b2-c3"}"#).as_deref(), Some("a1b2-c3"));

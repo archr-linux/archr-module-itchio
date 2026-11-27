@@ -739,11 +739,11 @@ impl App {
             }
             Done::LoginCode(started) => {
                 if self.login.is_some() {
-                    log!("login: code {} shown", started.user_code);
+                    log!("login: waiting for the phone");
                     self.send("screen.busy", json!({"text": null}));
                     self.send(
                         "screen.qr",
-                        json!({"id": "login", "title": "@login.title", "value": started.url, "text": "@login.text", "code": started.user_code}),
+                        json!({"id": "login", "title": "@login.title", "value": started.url, "text": "@login.text"}),
                     );
                 }
             }
@@ -820,7 +820,6 @@ impl App {
             Error::TooLarge => "@error.too_large",
             Error::Cancelled => return,
             Error::SignedOut => "@error.signed_out",
-            Error::NotApproved => "@login.unavailable",
             Error::Parse(_) | Error::Other(_) => fallback,
         };
         if let Error::Parse(d) | Error::Other(d) = e {
@@ -1539,7 +1538,6 @@ impl App {
                 let text = match fail {
                     LoginFail::Denied => "@login.denied",
                     LoginFail::Expired => "@login.expired",
-                    LoginFail::Error(Error::NotApproved) => "@login.unavailable",
                     LoginFail::Error(Error::SignedOut) => "@login.bad_key",
                     LoginFail::Error(Error::Offline) => "@error.offline",
                     _ => "@login.failed",
@@ -1714,7 +1712,6 @@ impl App {
                     Error::TooLarge => json!("@error.too_large"),
                     Error::Cancelled => json!("@error.download_stopped"),
                     Error::SignedOut => json!("@error.signed_out"),
-                    Error::NotApproved => json!("@login.unavailable"),
                     Error::Parse(d) | Error::Other(d) => protocol::text("@error.download", json!({"detail": d})),
                 };
                 if matches!(e, Error::Cancelled) {

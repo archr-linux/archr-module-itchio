@@ -685,8 +685,8 @@ fn with_qr(name: &str) -> Harness {
 /// itch.io's answers for a login that the phone approves, and one bought game.
 fn account_routes(net: &Fake) {
     use archr_itchio::http::Method;
-    net.route(Method::Post, "https://api.itch.io/oauth/device/poll", r#"{"status":"approved","code":"CODE1"}"#);
-    net.route(Method::Post, "https://api.itch.io/oauth/device", r#"{"device_code":"DEV1","user_code":"KX7T-4MPB","verification_uri":"https://itch.io/user/oauth/device","verification_uri_complete":"https://itch.io/user/oauth/device?code=abc","expires_in":600,"interval":1}"#);
+    // What arch-r.io's callback page left: the phone approved.
+    net.route(Method::Get, "https://arch-r.io/api/itchio-login/", "code=CODE1");
     net.route(Method::Post, "https://api.itch.io/oauth/token", r#"{"access_token":"KEY1","token_type":"bearer"}"#);
     net.route(Method::Get, "https://api.itch.io/profile/owned-keys?page=1&", r#"{"page":1,"owned_keys":[{"id":555,"game_id":777,"game":{"id":777,"title":"Glory Hunters","url":"https://2think.itch.io/glory-hunters","cover_url":"https://img.itch.zone/g.png","user":{"username":"2think","display_name":"2think"}}}]}"#);
     net.route(Method::Get, "https://api.itch.io/profile/owned-keys?page=2&", r#"{"page":2,"owned_keys":{}}"#);
@@ -704,17 +704,17 @@ fn account_routes(net: &Fake) {
 }
 
 #[test]
-fn bought_offers_signing_in_and_says_when_itch_io_has_not_opened_it() {
-    let mut h = with_qr("login-closed");
+fn bought_offers_signing_in_and_says_when_the_phone_refused() {
+    let mut h = with_qr("login-refused");
+    h.net.route(archr_itchio::http::Method::Get, "https://arch-r.io/api/itchio-login/", "error=access_denied");
     h.send(call("screen.chip", json!({"screen":"catalog","chip":"owned"})));
     let items = h.items("catalog");
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["id"], "account:login");
     assert_eq!(items[0]["title"], "@login.item");
-    // No route: itch.io answers 404, as for an application not approved.
     h.send(call("screen.select", json!({"screen":"catalog","item":"account:login"})));
-    assert!(h.sent(QR).iter().all(|q| q["params"]["value"].is_null()), "no code to scan");
-    assert_eq!(h.last("screen.toast")["params"]["text"], "@login.unavailable");
+    assert!(h.last(QR)["params"]["value"].is_null(), "the code goes");
+    assert_eq!(h.last("screen.toast")["params"]["text"], "@login.denied");
     assert!(!h.home.join("account.json").exists());
     // Without screen.qr in the launcher there is no Bought tab at all.
     let h = started("login-noqr", json!({}));
@@ -728,9 +728,15 @@ fn signing_in_with_the_phone_lists_and_downloads_the_games_bought() {
     account_routes(&h.net);
     h.send(call("screen.chip", json!({"screen":"catalog","chip":"owned"})));
     h.send(call("screen.select", json!({"screen":"catalog","item":"account:login"})));
-    let shown = h.sent(QR).into_iter().find(|q| q["params"]["code"] == "KX7T-4MPB").unwrap().clone();
+    let shown = h.sent(QR).into_iter().find(|q| q["params"]["value"].is_string()).unwrap().clone();
     assert_eq!(shown["params"]["id"], "login");
-    assert_eq!(shown["params"]["value"], "https://itch.io/user/oauth/device?code=abc");
+    let url = shown["params"]["value"].as_str().unwrap().to_string();
+    assert!(url.starts_with("https://itch.io/user/oauth?client_id="), "{url}");
+    let param = |k: &str| url.split(['?', '&']).find_map(|p| p.strip_prefix(&format!("{k}="))).unwrap().to_string();
+    // The callback that leaves the code is asked for by this login's state.
+    let state = param("state");
+    assert_eq!(state.len(), 52);
+    assert!(h.net.urls().iter().any(|u| *u == format!("https://arch-r.io/api/itchio-login/{state}")));
     assert!(h.last(QR)["params"]["value"].is_null(), "the code goes once signed in");
     assert_eq!(h.last("screen.toast")["params"]["text"]["key"], "@login.ok");
     // PKCE: the verifier sent at the end hashes to the challenge sent first.
@@ -738,10 +744,11 @@ fn signing_in_with_the_phone_lists_and_downloads_the_games_bought() {
     let form = |url: &str, k: &str| {
         log.iter().find(|r| r.url == url).and_then(|r| r.form.iter().find(|(f, _)| f == k).map(|(_, v)| v.clone())).unwrap()
     };
-    let challenge = form("https://api.itch.io/oauth/device", "code_challenge");
     let verifier = form("https://api.itch.io/oauth/token", "code_verifier");
-    assert_eq!(archr_itchio::account::Pkce::from_verifier(verifier).challenge, challenge);
-    assert_eq!(form("https://api.itch.io/oauth/token", "redirect_uri"), "urn:itchio:poll");
+    assert_eq!(archr_itchio::account::Pkce::from_verifier(verifier).challenge, param("code_challenge"));
+    assert_eq!(form("https://api.itch.io/oauth/token", "code"), "CODE1");
+    assert_eq!(form("https://api.itch.io/oauth/token", "redirect_uri"), "https://arch-r.io/itchio/callback/");
+    assert_eq!(param("redirect_uri"), "https%3A%2F%2Farch-r.io%2Fitchio%2Fcallback%2F");
     // Kept for the module alone.
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(h.home.join("account.json")).unwrap().permissions().mode();

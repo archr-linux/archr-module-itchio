@@ -1,5 +1,5 @@
 id = "itchio"
-version = "0.3.0"
+version = "0.3.1"
 api_version = 4
 name = { en = "Itch.io", pt_BR = "Itch.io", es = "Itch.io", ru = "Itch.io" }
 description = { en = "Browse and download free homebrew games from itch.io for Game Boy, GBC, GBA, NES, Mega Drive and PICO-8, plus itch.io games ready to run through PortMaster. Unofficial; not affiliated with itch.io.", pt_BR = "Navegue e baixe jogos homebrew grátis do itch.io para Game Boy, GBC, GBA, NES, Mega Drive e PICO-8, e jogos do itch.io prontos para rodar pelo PortMaster. Não oficial; sem vínculo com o itch.io.", es = "Explora y descarga juegos homebrew gratuitos de itch.io para Game Boy, GBC, GBA, NES, Mega Drive y PICO-8, y juegos de itch.io listos para jugar con PortMaster. No oficial; sin relación con itch.io.", ru = "Каталог и загрузка бесплатных homebrew-игр с itch.io для Game Boy, GBC, GBA, NES, Mega Drive и PICO-8, а также игр с itch.io, готовых к запуску через PortMaster. Неофициально; не связано с itch.io." }

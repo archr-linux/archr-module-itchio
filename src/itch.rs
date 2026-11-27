@@ -17,7 +17,7 @@ use crate::catalog::{self, Item, Source};
 use crate::download::{self, Candidate, DownloadPage, MAX_FILE};
 use crate::feed;
 use crate::game::{self, GameDetail};
-use crate::account::{self, Account, Owned, Pkce, Poll, Started};
+use crate::account::{self, Account, Owned, Pkce, Poll};
 use crate::http::{NetError, Request, Transport};
 use crate::ports::{self, Port};
 use crate::settings::Sort;
@@ -41,8 +41,6 @@ pub enum Error {
     Cancelled,
     /// The API refused the user's key (revoked, or a wrong one typed).
     SignedOut,
-    /// itch.io has not approved ArchR's application for QR code login yet.
-    NotApproved,
     Other(String),
 }
 
@@ -57,7 +55,6 @@ impl std::fmt::Display for Error {
             Error::TooLarge => f.write_str("file too large"),
             Error::Cancelled => f.write_str("cancelled"),
             Error::SignedOut => f.write_str("the itch.io key no longer works"),
-            Error::NotApproved => f.write_str("QR code login not approved for this application"),
             Error::Other(d) => f.write_str(d),
         }
     }
@@ -350,36 +347,19 @@ impl Itch {
         }
     }
 
-    /// Step 2 of the QR code login: what the QR code and the screen show.
-    pub fn login_start(&self, pkce: &Pkce) -> Result<Started, Error> {
-        let form = [
-            ("client_id", account::CLIENT_ID),
-            ("scope", account::SCOPES),
-            ("code_challenge", pkce.challenge.as_str()),
-            ("code_challenge_method", "S256"),
-        ];
-        let resp = self.net.send(&Request::post(format!("{}/oauth/device", account::API), &form))?;
+    /// Whether the phone came back: what arch-r.io's callback page left for
+    /// this login's state (nothing yet: 404).
+    pub fn login_poll(&self, state: &str) -> Result<Poll, Error> {
+        let resp = self.net.send(&Request::get(format!("{}{state}", account::RELAY)))?;
         match resp.status {
-            200 => account::parse_started(&resp.text(MAX_PAGE)?).ok_or_else(|| Error::Parse("login start".into())),
-            // Not approved for QR code login (yet), or its redirect is not
-            // urn:itchio:poll.
-            404 => Err(Error::NotApproved),
-            s => Err(Error::Other(format!("HTTP {s} starting the itch.io login"))),
-        }
-    }
-
-    /// Step 4: whether the user decided. An unknown or used code is expired.
-    pub fn login_poll(&self, device_code: &str) -> Result<Poll, Error> {
-        let form = [("client_id", account::CLIENT_ID), ("device_code", device_code)];
-        let resp = self.net.send(&Request::post(format!("{}/oauth/device/poll", account::API), &form))?;
-        match resp.status {
-            200 => account::parse_poll(&resp.text(MAX_PAGE)?).ok_or_else(|| Error::Parse("login poll".into())),
-            400 => Ok(Poll::Expired),
+            200 => account::parse_relay(&resp.text(MAX_PAGE)?).ok_or_else(|| Error::Parse("login answer".into())),
+            404 => Ok(Poll::Pending),
+            429 => Err(Error::RateLimited),
             s => Err(Error::Other(format!("HTTP {s} waiting for the itch.io login"))),
         }
     }
 
-    /// Step 5: the approved code for the user's key, and their name.
+    /// The approved code for the user's key, and their name.
     pub fn login_finish(&self, code: &str, pkce: &Pkce, device: &str) -> Result<Account, Error> {
         let form = [
             ("grant_type", "authorization_code"),
