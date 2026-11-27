@@ -258,7 +258,7 @@ impl Itch {
         listed: &str,
         enabled: &dyn Fn(&str) -> bool,
         cancel: &AtomicBool,
-        progress: &mut dyn FnMut(u8),
+        progress: &mut dyn FnMut(u64, u64),
     ) -> Result<Downloaded, Error> {
         let (key_id, page) = self.download_page(game_url, csrf)?;
         let downloads = self.home.join("downloads");
@@ -297,7 +297,7 @@ impl Itch {
         cdn: &str,
         (listed, enabled): (&str, &dyn Fn(&str) -> bool),
         cancel: &AtomicBool,
-        progress: &mut dyn FnMut(u8),
+        progress: &mut dyn FnMut(u64, u64),
     ) -> Result<Option<Downloaded>, Error> {
         let downloads = self.home.join("downloads");
         fs::create_dir_all(&downloads)?;
@@ -443,7 +443,7 @@ impl Itch {
         owned: &Owned,
         (listed, enabled): (&str, &dyn Fn(&str) -> bool),
         cancel: &AtomicBool,
-        progress: &mut dyn FnMut(u8),
+        progress: &mut dyn FnMut(u64, u64),
     ) -> Result<Downloaded, Error> {
         let (game, key_id) = (owned.game_id, owned.key_id);
         let body = self.api(Request::get(format!("{}/games/{game}/uploads?download_key_id={key_id}", account::API)).api(key))?;
@@ -525,7 +525,7 @@ impl Itch {
         url: &str,
         part: &Path,
         cancel: &AtomicBool,
-        progress: &mut dyn FnMut(u8),
+        progress: &mut dyn FnMut(u64, u64),
     ) -> Result<Option<String>, Error> {
         let etag_path = part.with_extension("etag");
         let old_etag = fs::read_to_string(&etag_path).ok();
@@ -560,7 +560,9 @@ impl Itch {
             let mut body = resp.body;
             let mut done = start;
             let mut buf = vec![0u8; 64 * 1024];
-            let mut last_pct = u8::MAX;
+            // Bytes so far and expected (0: unknown), each new percent or,
+            // without a size, each 256 KiB.
+            let mut last_mark = u64::MAX;
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Error::Cancelled);
@@ -574,12 +576,13 @@ impl Itch {
                     return Err(Error::TooLarge);
                 }
                 file.write_all(&buf[..n])?;
-                if let Some(t) = total.filter(|t| *t > 0) {
-                    let pct = (done * 100 / t).min(100) as u8;
-                    if pct != last_pct {
-                        last_pct = pct;
-                        progress(pct);
-                    }
+                let mark = match total.filter(|t| *t > 0) {
+                    Some(t) => done * 100 / t,
+                    None => done >> 18,
+                };
+                if mark != last_mark {
+                    last_mark = mark;
+                    progress(done, total.unwrap_or(0));
                 }
             }
             file.sync_all()?;

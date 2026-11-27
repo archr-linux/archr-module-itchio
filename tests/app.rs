@@ -379,6 +379,36 @@ fn used_space_goes_to_the_settings_row() {
 }
 
 #[test]
+fn a_launcher_that_draws_waits_keeps_three_buttons_and_gets_the_bytes() {
+    let mut h = Harness::new("waits", Fake::site(), json!({}));
+    let caps = json!(["screen.qr", "screen.transfer", "button.hint", "button.disabled"]);
+    h.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"settings":{},"capabilities":caps}}));
+    h.send(call("screen.select", json!({"item":OPOSSUM})));
+    assert!(h.last("screen.show")["params"]["transfer"].is_null(), "nothing runs yet");
+    h.clear();
+    h.send(request(2, "action.invoke", json!({"action":"download","context":{"item":OPOSSUM}})));
+    // While it downloads: three buttons in place, A cancels, Apagar dimmed.
+    let during = h.sent("screen.show").into_iter().find(|s| !s["params"]["transfer"].is_null()).unwrap().clone();
+    let buttons = during["params"]["buttons"].as_array().unwrap();
+    let ids: Vec<&str> = buttons.iter().map(|b| b["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["get", "delete", "page"]);
+    assert_eq!(buttons[0]["action"], "cancel-download");
+    assert_eq!(buttons[0]["hint"], "@cancel_download");
+    assert_eq!(buttons[1]["disabled"], true);
+    assert_eq!(buttons[2]["label"], "@qr.page_short");
+    assert_eq!(during["params"]["transfer"]["steps"][1]["args"]["system"], "GB");
+    // The bytes come as transfer patches, the last one whole.
+    let waits: Vec<&Value> = h.sent("screen.patch").into_iter().filter(|p| p["params"]["transfer"].is_object()).collect();
+    let last = &waits.last().unwrap()["params"]["transfer"];
+    assert_eq!((last["step"].as_u64(), last["done"].as_u64()), (Some(0), last["total"].as_u64()));
+    // Ready: the same three places, short labels.
+    let ready = h.last("screen.show")["params"].clone();
+    assert!(ready["transfer"].is_null());
+    let labels: Vec<&str> = ready["buttons"].as_array().unwrap().iter().map(|b| b["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["@install", "@delete_short", "@qr.page_short"]);
+}
+
+#[test]
 fn qr_button_only_with_the_capability() {
     let mut h = Harness::new("qr", Fake::site(), json!({}));
     h.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"settings":{},"capabilities":["screen.qr"]}}));

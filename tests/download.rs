@@ -29,9 +29,12 @@ fn all(_: &str) -> bool {
 
 fn run(itch: &Itch, url: &str, listed: &str) -> Result<archr_itchio::itch::Downloaded, Error> {
     let mut seen = Vec::new();
-    let r = itch.download(url, Some("token"), listed, &all, &AtomicBool::new(false), &mut |p| seen.push(p));
+    let r = itch.download(url, Some("token"), listed, &all, &AtomicBool::new(false), &mut |done, total| {
+        seen.push((done, total))
+    });
     if r.is_ok() {
-        assert_eq!(seen.last(), Some(&100));
+        let &(done, total) = seen.last().unwrap();
+        assert!(total > 0 && done == total, "{seen:?}");
     }
     r
 }
@@ -61,7 +64,7 @@ fn zip_without_a_rom_is_no_file() {
     let itch = Itch::new(tobu_site(fixture_bytes("sample-rom.zip")), &home);
     // Listed as NES, and the GB system switched off: nothing fits.
     let only_nes = |s: &str| s == "nes";
-    let r = itch.download(TOBU, None, "nes", &only_nes, &AtomicBool::new(false), &mut |_| {});
+    let r = itch.download(TOBU, None, "nes", &only_nes, &AtomicBool::new(false), &mut |_, _| {});
     assert_eq!(r.unwrap_err(), Error::NoFile);
 }
 
@@ -119,7 +122,7 @@ fn files_over_the_launchers_limit_are_refused() {
 fn a_cancelled_download_keeps_its_part() {
     let home = temp_home("cancel");
     let itch = Itch::new(Fake::site(), &home);
-    let r = itch.download(OPOSSUM, None, "gb", &all, &AtomicBool::new(true), &mut |_| {});
+    let r = itch.download(OPOSSUM, None, "gb", &all, &AtomicBool::new(true), &mut |_, _| {});
     assert_eq!(r.unwrap_err(), Error::Cancelled);
     assert!(home.join("downloads/.3100619.part").exists());
 }

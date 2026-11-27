@@ -116,6 +116,14 @@ pub struct App {
     /// The launcher puts a new version in the old one's place
     /// (`rom.install.replace`); an older one would install a second copy.
     replace: bool,
+    /// The launcher draws a wait by the buttons (`screen.transfer`,
+    /// `button.hint`, `button.disabled`): the buttons keep their places
+    /// while a game downloads and installs (Progresso-itch-baixando).
+    waits: bool,
+    /// Each running download's own stop, for "Cancel download".
+    stops: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
+    /// Bytes so far and expected of each running download.
+    bytes: HashMap<String, (u64, u64)>,
     /// Why the last download or install of a game failed, shown on its
     /// detail screen until the next try.
     last_error: HashMap<String, Value>,
@@ -171,6 +179,9 @@ impl App {
             offline_shown: false,
             qr: false,
             replace: false,
+            waits: false,
+            stops: HashMap::new(),
+            bytes: HashMap::new(),
             last_error: HashMap::new(),
             live: Arc::default(),
             window: 0,
@@ -233,6 +244,10 @@ impl App {
                 }
                 self.qr = has_capability(params.get("capabilities"), "screen.qr");
                 self.replace = has_capability(params.get("capabilities"), "rom.install.replace");
+                let caps = params.get("capabilities");
+                self.waits = ["screen.transfer", "button.hint", "button.disabled"]
+                    .iter()
+                    .all(|c| has_capability(caps, c));
                 self.device = params.get("device").and_then(Value::as_str).unwrap_or("").chars().take(40).collect();
                 self.account = Account::load(&self.home());
                 let typed = params.get("settings").and_then(|v| v.get(KEY_SETTING)).cloned().unwrap_or(Value::Null);
@@ -446,6 +461,12 @@ impl App {
                 self.toast(json!(if ok { "@toast.cache_cleared" } else { "@error.other" }), if ok { "good" } else { "bad" });
             }
             ("download", Some(id)) => self.download(&id),
+            ("cancel-download", Some(id)) => {
+                if let Some(stop) = self.stops.get(&id) {
+                    log!("download {id}: cancelled");
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             ("logout", _) => {
                 if self.account.is_some() {
                     self.sign_out();
@@ -690,7 +711,12 @@ impl App {
             Done::Cover { screen, id, path } => {
                 self.send("screen.patch", json!({"screen": screen, "target": format!("item:{id}"), "image": path}));
             }
-            Done::Progress { id, percent } => {
+            Done::Progress { id, done, total } => {
+                let percent = if total > 0 { (done.min(total) * 100 / total) as u8 } else { 0 };
+                self.bytes.insert(id.clone(), (done, total));
+                if self.waits {
+                    self.patch_wait(&id);
+                }
                 if self.waiting.remove(&id) {
                     self.patch_button(&id);
                 }
@@ -1270,10 +1296,16 @@ impl App {
         }
         screen["facts"] = json!(facts);
         screen["buttons"] = json!(self.buttons(id, game, port.is_some()));
+        if self.waits {
+            screen["transfer"] = self.transfer(id);
+        }
         self.send("screen.show", screen);
     }
 
     fn buttons(&self, id: &str, game: &GameDetail, is_port: bool) -> Vec<Value> {
+        if let Some(buttons) = self.wait_buttons(id) {
+            return buttons;
+        }
         let button = |label: &str, icon: &str, action: &str| json!({"id": "get", "label": label, "icon": icon, "action": action});
         let mut buttons = Vec::new();
         match (self.jobs.get(id), self.state.installed.get(id)) {
@@ -1302,7 +1334,9 @@ impl App {
             (None, None) if is_port => buttons.push(button("@install", "download", "install")),
             (None, None) if self.state.ready.contains_key(id) => {
                 buttons.push(button("@install", "download", "install"));
-                buttons.push(json!({"id": "delete", "label": "@delete_download", "icon": "trash-2",
+                // Short, as the three buttons of the wait: they stay in place.
+                let label = if self.waits { "@delete_short" } else { "@delete_download" };
+                buttons.push(json!({"id": "delete", "label": label, "icon": "trash-2",
                                     "action": "delete-download", "key": "x"}));
             }
             (None, None) if self.state.partial.contains(id) && (game.price.downloadable() || self.owned_gettable(id)) => {
@@ -1316,9 +1350,67 @@ impl App {
         // Three buttons at most: a fourth squeezes them all. The page on
         // the phone gives way to an update, and comes back after it.
         if buttons.len() < MAX_BUTTONS {
-            buttons.extend(self.qr_button(!game.price.downloadable() && !self.owns(id)));
+            let short = self.waits && buttons.len() == MAX_BUTTONS - 1;
+            buttons.extend(self.qr_button(!game.price.downloadable() && !self.owns(id)).map(|mut b| {
+                if short && b["label"] == "@qr.page" {
+                    b["label"] = json!("@qr.page_short");
+                }
+                b
+            }));
         }
         buttons
+    }
+
+    /// While a game downloads or installs, with a launcher that draws the
+    /// wait: the same three buttons as when it is ready (Instalar, Apagar,
+    /// Página), the first one working, Apagar dimmed; A cancels a download.
+    fn wait_buttons(&self, id: &str) -> Option<Vec<Value>> {
+        if !self.waits {
+            return None;
+        }
+        let first = match self.jobs.get(id)? {
+            Job::Downloading(p) => json!({"id": "get", "icon": "download", "progress": p,
+                "label": if self.waiting.contains(id) { "@download_waiting" } else { "@downloading" },
+                "action": "cancel-download", "hint": "@cancel_download"}),
+            Job::Installing(p) => json!({"id": "get", "icon": "download", "progress": p,
+                "label": "@installing", "action": "none", "hint": "@installing"}),
+            Job::Removing => return None,
+        };
+        let delete = json!({"id": "delete", "label": "@delete_short", "icon": "trash-2",
+                            "action": "none", "disabled": true});
+        let mut buttons = vec![first, delete];
+        buttons.extend(self.qr_button(false).map(|mut b| {
+            b["label"] = json!("@qr.page_short");
+            b
+        }));
+        Some(buttons)
+    }
+
+    /// The wait the detail screen shows by its buttons: download, then
+    /// install into the game's system; `null` when nothing runs.
+    fn transfer(&self, id: &str) -> Value {
+        let step = match self.jobs.get(id) {
+            Some(Job::Downloading(_)) => 0,
+            Some(Job::Installing(_)) => 1,
+            _ => return Value::Null,
+        };
+        let system = self.find(id).map_or("", |item| chip_label(&item.system));
+        let (done, total) = if step == 0 { self.bytes.get(id).copied().unwrap_or((0, 0)) } else { (0, 0) };
+        json!({
+            "steps": ["@step_download", {"key": "@step_install", "args": {"system": system}}],
+            "step": step,
+            "done": done,
+            "total": total,
+        })
+    }
+
+    /// The open detail's wait, again.
+    fn patch_wait(&mut self, id: &str) {
+        if self.open.as_deref() != Some(id) {
+            return;
+        }
+        let transfer = self.transfer(id);
+        self.send("screen.patch", json!({"screen": format!("game:{id}"), "transfer": transfer}));
     }
 
     /// The game's page on the phone; for a game on sale, where to buy it.
@@ -1583,6 +1675,7 @@ impl App {
             listed: item.system.clone(),
             enabled,
             owned: self.owned_key(id),
+            stop: self.stops.entry(id.to_string()).or_default().clone(),
         });
         self.last_error.remove(id);
         self.state.partial.insert(id.to_string());
@@ -1593,6 +1686,8 @@ impl App {
 
     fn downloaded(&mut self, id: &str, result: Result<Downloaded, Error>) {
         self.jobs.remove(id);
+        self.stops.remove(id);
+        self.bytes.remove(id);
         match result {
             Ok(done) => {
                 let size = std::fs::metadata(self.home().join(&done.file)).map(|m| m.len()).unwrap_or(0);
@@ -1622,7 +1717,12 @@ impl App {
                     Error::NotApproved => json!("@login.unavailable"),
                     Error::Parse(d) | Error::Other(d) => protocol::text("@error.download", json!({"detail": d})),
                 };
-                self.fail(id, text);
+                if matches!(e, Error::Cancelled) {
+                    // The user's own "Cancel download": a note, not a failure.
+                    self.toast(json!("@toast.download_cancelled"), "info");
+                } else {
+                    self.fail(id, text);
+                }
             }
         }
         self.refresh(id);

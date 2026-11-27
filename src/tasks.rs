@@ -42,6 +42,9 @@ pub enum Task {
         enabled: Vec<&'static str>,
         /// A game the user bought: through the API with their key.
         owned: Option<(String, Owned)>,
+        /// Raised by "Cancel download": this download stops, its partial
+        /// file stays for the next one.
+        stop: Arc<AtomicBool>,
     },
     /// QR code login, from the code to the key; `stop` when the user
     /// closed the code.
@@ -80,7 +83,8 @@ pub enum Done {
     /// `path` is `None` when the picture could not be had.
     Shot { id: String, index: usize, path: Option<String> },
     Cover { screen: String, id: String, path: String },
-    Progress { id: String, percent: u8 },
+    /// Bytes so far and expected (0: unknown).
+    Progress { id: String, done: u64, total: u64 },
     Downloaded { id: String, result: Result<Downloaded, Error> },
     /// The download lost the network and waits to try again.
     Waiting { id: String },
@@ -286,13 +290,15 @@ impl Task {
                     }
                 }
             }
-            Task::Download { id, url, csrf, listed, enabled, owned } => {
+            Task::Download { id, url, csrf, listed, enabled, owned, stop } => {
+                // The app's end or this download's own cancel.
+                let cancel = &*stop;
                 let enabled_fn = |s: &str| enabled.contains(&s);
                 let started = Instant::now();
                 let mut pause = Duration::from_secs(2);
                 let result = loop {
                     let result = {
-                        let mut progress = |percent| emit(Done::Progress { id: id.clone(), percent });
+                        let mut progress = |done, total| emit(Done::Progress { id: id.clone(), done, total });
                         match &owned {
                             Some((key, game)) => {
                                 itch.owned_download(key, game, (&listed, &enabled_fn), cancel, &mut progress)
